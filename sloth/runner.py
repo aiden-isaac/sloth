@@ -4,11 +4,12 @@ import json
 from pathlib import Path
 import tempfile
 import subprocess
+import re
 
 from .editor import editor_args, execute, prepare_aider, prompt
 from .isolation import sandbox
 from .plan import TASK, baseline, check_pinned, contract, discover, task_path
-from .profiles import preflight, profile, state_home
+from .profiles import endpoint_facts, preflight, profile, state_home
 from .relay import Relay
 from .state import create, git, load, lock, save
 
@@ -82,6 +83,22 @@ def checkpoint(plan, task, state, attempt, manual=False):
     save(state['directory'], state)
 
 
+def failure_kind(result, evidence, checked, feedback):
+    if result['outcome'] in ('stopped', 'deadline'):
+        return result['outcome']
+    if any(item['outcome'] == 'ambiguous_endpoint_failure' for item in evidence):
+        return 'ambiguous_endpoint_failure'
+    if any(item.get('finish_reason') == 'length' for item in evidence):
+        return 'output_budget'
+    if checked:
+        return 'verification_failed'
+    if any(item['outcome'] == 'rejected' for item in evidence):
+        return 'request_refused'
+    if 'SEARCH block failed to match' in feedback or 'InvalidEditFormat' in feedback:
+        return 'editor_format'
+    return 'unknown_editor_failure'
+
+
 def drive(directory):
     directory = Path(directory).resolve()
     with lock(directory):
@@ -89,8 +106,10 @@ def drive(directory):
         try:
             plan = work_plan(state)
             runtime = prepare_aider(state['config'], state_home() / 'tokenizers')
-            if state['phase'] == 'preflight':
+            if not state.get('baseline_passed'):
                 baseline(plan, lambda args: check(plan, args, state, directory / 'baseline.log', 'baseline'))
+                state['baseline_passed'] = True
+                save(directory, state)
             for task in plan['tasks']:
                 if task['id'] in state['initial_done'] + state['completed']:
                     continue
@@ -104,6 +123,7 @@ def drive(directory):
                 logs = directory / task['id']
                 logs.mkdir(exist_ok=True, mode=0o700)
                 while state['attempts'].get(task['id'], 0) < 3:
+                    endpoint_facts(state['profile'])
                     number = state['attempts'].get(task['id'], 0) + 1
                     state['attempts'][task['id']] = number
                     state['phase'] = 'editing'
@@ -121,7 +141,9 @@ def drive(directory):
                     state['request_evidence'] = evidence
                     (logs / f'{number}.request.json').write_text(json.dumps(evidence, indent=2))
                     allowed_diff(plan, task, state)
+                    checked = False
                     if result['exit'] == 0 and result['outcome'] == 'completed':
+                        checked = True
                         if check(plan, task['check'], state, logs / f'{number}.check.log') == 0:
                             checkpoint(plan, task, state, number)
                             break
@@ -131,8 +153,21 @@ def drive(directory):
                     with failure.open('rb') as stream:
                         stream.seek(max(0, failure.stat().st_size - 2500))
                         state['feedback'] = stream.read().decode(errors='replace')
+                    kind = failure_kind(result, evidence, checked, state['feedback'])
+                    content = {name: hashlib.sha256((plan['project'] / name).read_bytes()).hexdigest()
+                               for name in task['edit']}
+                    signature = hashlib.sha256(json.dumps([content, kind,
+                        re.sub(r'\s+', ' ', state['feedback']).strip()], sort_keys=True).encode()).hexdigest()
+                    failures = state.setdefault('failures', {}).setdefault(task['id'], [])
+                    repeated = bool(failures and failures[-1]['signature'] == signature)
+                    failures.append({'attempt': number, 'kind': kind, 'signature': signature})
+                    state['failure_kind'] = kind
                     state['phase'] = 'repair'
                     save(directory, state)
+                    if repeated:
+                        raise ValueError('Repeated identical failure with unchanged task content; manual help required')
+                    if kind in ('stopped', 'deadline', 'ambiguous_endpoint_failure', 'request_refused'):
+                        raise ValueError(f'Attempt paused: {kind}; inspect evidence before an explicit resume')
                 else:
                     raise ValueError(f'Task {task["id"]} exhausted three attempts; inspect {logs}')
             state['task'] = None
@@ -140,8 +175,8 @@ def drive(directory):
                 raise ValueError('Final integration failed; checkpoints are retained')
             state.update(phase='ready', error=None)
             save(directory, state)
-        except (ValueError, OSError, subprocess.SubprocessError) as exc:
-            state.update(phase='paused', error=str(exc))
+        except (ValueError, OSError, subprocess.SubprocessError, KeyboardInterrupt) as exc:
+            state.update(resume_phase=state['phase'], phase='paused', error=str(exc) or 'Interrupted by user')
             save(directory, state)
             raise
         return state

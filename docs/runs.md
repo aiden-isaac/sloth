@@ -15,3 +15,11 @@ Keep the printed full run-directory path for later `sloth resume RUN` or
 `sloth verify RUN`. Git checkpoints are completion evidence; logs are diagnostics.
 Preserve the directory when inspecting a failed run. Nothing is automatically
 merged, pushed, archived, or deleted.
+
+Editor attempts are recorded before invocation and remain consumed after an
+interruption. Three attempts is the per-task maximum; identical repeated failures
+with unchanged content pause earlier. Endpoint checks before a new invocation have
+a separate three-probe bound and do not consume an editor attempt. Ambiguous
+in-flight failures, explicit deadline expiry, and refused requests pause for
+inspection rather than silently repeating a costly request. Failure classification
+is limited to observed evidence; unknown editor failures remain labeled unknown.

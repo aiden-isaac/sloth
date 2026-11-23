@@ -87,26 +87,7 @@ def qualification_path(facts):
     return state_home() / 'qualifications' / (digest + '.json')
 
 
-def preflight(value, config, storage, require_qualification=True):
-    facts = identity(value, config['tools'])
-    for name in ('timeout', 'systemd-socket-activate'):
-        if not shutil.which(name):
-            raise ValueError(f'Missing Linux prerequisite: {name}')
-    if not Path('/usr/lib/systemd/systemd-socket-proxyd').is_file():
-        raise ValueError('Missing systemd-socket-proxyd')
-    storage = Path(storage)
-    storage.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with tempfile.TemporaryFile(dir=storage) as probe:
-        probe.write(b'sloth')
-        probe.flush()
-    if shutil.disk_usage(storage).free < 16 * 1024 * 1024:
-        raise ValueError('Run storage needs at least 16 MiB free; project/build size may require more')
-    with tempfile.TemporaryDirectory(dir=storage) as temporary:
-        result = subprocess.run(sandbox(temporary, runtime_paths=config['runtime_paths'],
-                                       bwrap=config['tools']['bwrap']) + ['--', '/usr/bin/true'],
-                                text=True, capture_output=True, timeout=10)
-        if result.returncode:
-            raise ValueError(f'Isolation preflight failed: {result.stderr[-1000:]}')
+def endpoint_facts(value):
     last_error = None
     for _ in range(3):
         try:
@@ -128,8 +109,31 @@ def preflight(value, config, storage, require_qualification=True):
     served = props.get('default_generation_settings', {}).get('n_ctx')
     if type(served) is int and value['context'] > served:
         raise ValueError(f'Configured context {value["context"]} exceeds served context {served}')
-    facts['served_context'] = served
-    facts['engine'] = {k: props[k] for k in ('build_info', 'model_path') if k in props}
+    return {'served_context': served,
+            'engine': {k: props[k] for k in ('build_info', 'model_path') if k in props}}
+
+
+def preflight(value, config, storage, require_qualification=True):
+    facts = identity(value, config['tools'])
+    for name in ('timeout', 'systemd-socket-activate'):
+        if not shutil.which(name):
+            raise ValueError(f'Missing Linux prerequisite: {name}')
+    if not Path('/usr/lib/systemd/systemd-socket-proxyd').is_file():
+        raise ValueError('Missing systemd-socket-proxyd')
+    storage = Path(storage)
+    storage.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with tempfile.TemporaryFile(dir=storage) as probe:
+        probe.write(b'sloth')
+        probe.flush()
+    if shutil.disk_usage(storage).free < 16 * 1024 * 1024:
+        raise ValueError('Run storage needs at least 16 MiB free; project/build size may require more')
+    with tempfile.TemporaryDirectory(dir=storage) as temporary:
+        result = subprocess.run(sandbox(temporary, runtime_paths=config['runtime_paths'],
+                                       bwrap=config['tools']['bwrap']) + ['--', '/usr/bin/true'],
+                                text=True, capture_output=True, timeout=10)
+        if result.returncode:
+            raise ValueError(f'Isolation preflight failed: {result.stderr[-1000:]}')
+    facts.update(endpoint_facts(value))
     path = qualification_path(facts)
     if require_qualification:
         if not path.is_file():
