@@ -36,3 +36,8 @@ additional read-only runtime dependencies needed inside the autonomous sandbox.
 Use `sloth --project /path/to/git-project` to select a target. Run `python3 -m
 unittest discover -s tests -v` for the harness checks as they land.
 
+Autonomous editor writes persist only to the task's declared regular files.
+Verification uses a separate offline scratch overlay. Git controls and private
+home directories are hidden. Additional `runtime_paths` are explicitly mounted
+read-only; provide narrow dependency directories, never a home directory or `/`.
+

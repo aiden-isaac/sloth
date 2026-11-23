@@ -12,6 +12,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from .isolation import sandbox
+
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -99,12 +101,9 @@ def preflight(value, config, storage, require_qualification=True):
         probe.flush()
     if shutil.disk_usage(storage).free < 16 * 1024 * 1024:
         raise ValueError('Run storage needs at least 16 MiB free; project/build size may require more')
-    # This probe runs trusted /usr/bin/true only, with the same namespace/overlay requirements.
     with tempfile.TemporaryDirectory(dir=storage) as temporary:
-        result = subprocess.run([config['tools']['bwrap'], '--unshare-all', '--die-with-parent',
-                                 '--ro-bind', '/usr', '/usr', '--symlink', 'usr/lib', '/lib',
-                                 '--symlink', 'usr/lib', '/lib64', '--overlay-src', temporary,
-                                 '--tmp-overlay', '/project', '--', '/usr/bin/true'],
+        result = subprocess.run(sandbox(temporary, runtime_paths=config['runtime_paths'],
+                                       bwrap=config['tools']['bwrap']) + ['--', '/usr/bin/true'],
                                 text=True, capture_output=True, timeout=10)
         if result.returncode:
             raise ValueError(f'Isolation preflight failed: {result.stderr[-1000:]}')
