@@ -47,7 +47,7 @@ def handoff(directory, launch):
             (Path(directory) / 'handoff.md').write_text(text)
             if state['phase'] != 'paused':
                 state['resume_phase'] = state['phase']
-            state.update(phase='paused', error='Manual OpenCode session; verify changes before resuming')
+            state.update(phase='paused', manual_pending=True, error='Manual OpenCode session; verify changes before resuming')
             save(directory, state)
             try:
                 launch(Path(state['work']), text)

@@ -59,3 +59,11 @@ stop controls. The interactive process holds the same run lock, receives a bound
 task/diff/failure brief, and cannot overlap an autonomous writer. Exiting always
 returns to a paused dashboard; verification is explicit. Without a retained run,
 `o` opens the selected project directly, even when it has no proposal.
+
+After handoff, `v` / `sloth verify RUN` checks only the next unfinished task's
+approved diff and independent acceptance command. A successful repair gets a
+manual-attributed checkpoint without another editor request, including when all
+three model attempts were spent. If tasks remain, the run stays paused; `r` can
+continue them. `resume` also verifies pending manual changes before asking the
+model to do more work. Protected changes and unexpected commits require inspection
+or a new reviewed run; they are never silently discarded or accepted.

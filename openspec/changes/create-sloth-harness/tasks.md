@@ -34,7 +34,7 @@ These tasks target the standalone Sloth project. Kensei is a read-only reference
 - [x] 5.2 Add the independent worker process and boundary-pause/immediate-stop controls with optional run duration; test responsive controls during a slow subprocess, child-process termination, observer exit, time-limit task boundaries, and continued availability of the separately running model server, and document unattended user-service invocation.
 - [x] 5.3 Launch real OpenCode with inherited terminal descriptors, an explicit local model, child-scoped configuration, and reliable terminal restoration; verify project selection and config precedence against installed OpenCode 1.17.9 in an isolated test environment, test missing/incompatible executables and launch errors, and document the supported version and interactive permission boundary.
 - [x] 5.4 Add quiescent autonomous-to-OpenCode handoff with a bounded brief and the run lock; test that no autonomous writer overlaps the interactive process, exiting OpenCode leaves execution paused, and direct OpenCode launch works without an OpenSpec proposal.
-- [ ] 5.5 Implement manual-task verification/checkpointing after handoff, including exhausted-model-budget recovery; test approved repairs passing independent checks without inference and refusals for protected changes or unexpected commits, and document how to resume or begin a revised reviewed run.
+- [x] 5.5 Implement manual-task verification/checkpointing after handoff, including exhausted-model-budget recovery; test approved repairs passing independent checks without inference and refusals for protected changes or unexpected commits, and document how to resume or begin a revised reviewed run.
 
 ## 6. Qualification and reporting
 

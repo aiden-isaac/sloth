@@ -92,7 +92,7 @@ def checkpoint(plan, task, state, attempt, manual=False):
     save(state['directory'], state)
 
 
-def reconcile(plan, state):
+def reconcile(plan, state, recheck=True):
     root, tool = plan['project'], state['config']['tools']['git']
     head = git(root, 'rev-parse', 'HEAD', tool=tool)
     if git(root, 'branch', '--show-current', tool=tool) != state['branch']:
@@ -138,14 +138,14 @@ def reconcile(plan, state):
     dirty = changed_files(plan, state)
     if dirty and (task is None or dirty - set(task['edit']) or phase in ('ready', 'checkpointed')):
         raise ValueError('Unexpected dirty worktree files during recovery: ' + ', '.join(sorted(dirty)))
-    if task and task['id'] not in expected_done and phase == 'checking':
+    if recheck and task and task['id'] not in expected_done and phase == 'checking':
         allowed_diff(plan, task, state)
         if check(plan, task['check'], state, Path(state['directory']) / 'recovery.check.log') == 0:
             checkpoint(plan, task, state, state['attempts'].get(task['id'], 0))
         else:
             state.update(phase='repair', feedback='Interrupted check was rerun and failed; see recovery.check.log')
             save(state['directory'], state)
-    elif phase == 'editing':
+    elif recheck and phase == 'editing':
         state.update(phase='repair', feedback='Prior editor attempt was interrupted and remains counted; inspect its log.')
         save(state['directory'], state)
 
@@ -205,6 +205,8 @@ def drive(directory):
         state = load(directory)
         state.update(pause_requested=False, stop_requested=False)
         try:
+            if state.get('manual_pending'):
+                raise ValueError('Manual handoff awaits verification; use sloth verify RUN or resume')
             plan = work_plan(state)
             reconcile(plan, state)
             runtime = prepare_aider(state['config'], state_home() / 'tokenizers')
@@ -306,6 +308,11 @@ def start(project, change, profile_name, config, duration=None):
 
 def resume(directory, config=None, duration=None):
     state = load(directory)
+    if state.get('manual_pending'):
+        verified = verify(directory)
+        if verified['phase'] == 'ready':
+            return verified
+        state = load(directory)
     current = config if config is not None else load_config(state['config'].get('config_file'))
     value = profile(current, state['profile_name'])
     if value != state['profile']:
@@ -323,13 +330,29 @@ def resume(directory, config=None, duration=None):
 def verify(directory):
     with lock(directory):
         state = load(directory)
+        state.update(pause_requested=False, stop_requested=False)
         try:
             plan = work_plan(state)
-            reconcile(plan, state)
+            reconcile(plan, state, recheck=False)
             expected = {task['id'] for task in plan['tasks']}
             if set(state['initial_done'] + state['completed']) != expected:
-                raise ValueError('Unfinished tasks require task verification before final integration')
-            integration(plan, state)
+                task = next(t for t in plan['tasks'] if t['id'] not in state['initial_done'] + state['completed'])
+                if state.get('task') not in (None, task['id']):
+                    raise ValueError('Manual repair must follow prerequisite order')
+                state['task'] = task['id']
+                allowed_diff(plan, task, state)
+                if check(plan, task['check'], state, Path(directory) / 'manual.check.log'):
+                    raise ValueError('Manual repair did not pass its independent acceptance check')
+                checkpoint(plan, task, state, state['attempts'].get(task['id'], 0), manual=True)
+                state['manual_pending'] = False
+                save(directory, state)
+            if set(state['initial_done'] + state['completed']) == expected:
+                state['manual_pending'] = False
+                integration(plan, state)
+            else:
+                state.update(resume_phase='checkpointed', phase='paused', error='Manual repair verified; resume when ready')
+                save(directory, state)
+                summary(state)
         except (ValueError, OSError, subprocess.SubprocessError) as exc:
             state.update(resume_phase=state['phase'], phase='paused', error=str(exc))
             save(directory, state)

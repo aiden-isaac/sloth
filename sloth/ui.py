@@ -123,6 +123,8 @@ def dashboard(screen, project, config):
         selected_change = change_names[change_index % len(change_names)] if change_names else None
         directories = runs(project)
         directory = directories[run_index % len(directories)] if directories else None
+        if pending_handoff:
+            directory = pending_handoff
         try:
             state = load(directory) if directory else None
             if pending_handoff:
