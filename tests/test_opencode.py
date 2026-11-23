@@ -22,6 +22,8 @@ class OpenCodeTest(unittest.TestCase):
             environment = {'HOME': folder, 'XDG_CONFIG_HOME': str(root / 'config'),
                            'XDG_DATA_HOME': str(root / 'data'), 'XDG_CACHE_HOME': str(root / 'cache'),
                            'XDG_STATE_HOME': str(root / 'state'), 'OPENCODE_DISABLE_DEFAULT_PLUGINS': '1',
+                           'OPENCODE_CONFIG_DIR': str(root / 'config/opencode'),
+                           'OPENCODE_TUI_CONFIG': str(root / 'config/opencode/tui.json'),
                            'OPENCODE_DISABLE_EXTERNAL_SKILLS': '1'}
             config = load_config(root / 'sloth.json')
             before = original.read_bytes()
@@ -29,6 +31,8 @@ class OpenCodeTest(unittest.TestCase):
                 with launch_settings(root, VALUE, config) as (_, child_env, model):
                     self.assertEqual(model, 'sloth-local/test-model')
                     self.assertNotEqual(child_env['XDG_CONFIG_HOME'], str(root / 'config'))
+                    self.assertNotIn('OPENCODE_CONFIG_DIR', child_env)
+                    self.assertNotIn('OPENCODE_TUI_CONFIG', child_env)
             self.assertEqual(original.read_bytes(), before)
 
     def test_no_executable_or_wrong_version_is_actionable(self):

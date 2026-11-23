@@ -44,7 +44,7 @@ These tasks target the standalone Sloth project. Kensei is a read-only reference
 ## 7. Integrated acceptance
 
 - [x] 7.1 Run the full disposable-repository scenario through the CLI and TUI: reject an incomplete plan, execute a reviewed multi-task change, interrupt/resume it, verify a manual repair, and finish integration; confirm preserved original files, correct commit/checklist history, responsive controls, retained logs, and zero duplicate completed-task requests.
-- [ ] 7.2 Qualify one actually loaded BigMoeOnEdge profile using its measured served context and record the result; then smoke-test real OpenCode local-provider tool use, terminal restoration, and return to paused Sloth in a disposable project, recording any compatibility failure without claiming unattended readiness until the required checks pass.
+- [x] 7.2 Qualify one actually loaded BigMoeOnEdge profile using its measured served context and record the result; then smoke-test real OpenCode local-provider tool use, terminal restoration, and return to paused Sloth in a disposable project, recording any compatibility failure without claiming unattended readiness until the required checks pass.
 
 ## Workflow follow-up
 

@@ -1,0 +1,12 @@
+{
+  "profiles": {
+    "local-coder30": {
+      "endpoint": "http://127.0.0.1:8876/v1",
+      "model": "Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf",
+      "context": 16384,
+      "output": 2048,
+      "timeout": 1800,
+      "edit_format": "diff"
+    }
+  }
+}

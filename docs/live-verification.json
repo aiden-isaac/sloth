@@ -1,0 +1,95 @@
+{
+  "date": "2026-11-23T15:21:23+0800",
+  "harness_verification": {
+    "full_suite_tests": 52,
+    "full_suite_passed": true,
+    "full_suite_seconds": 168.711,
+    "additional_affected_checks_passed": true,
+    "current_test_cases": 53
+  },
+  "hardware": {
+    "gpu": "NVIDIA RTX 4050 Laptop GPU, 6 GiB",
+    "system_ram_gib": 15.3
+  },
+  "engine": {
+    "build": "bmoe 0.47.2",
+    "served_context": 16384,
+    "smoke_service_memory_max_gib": 7,
+    "smoke_service_memory_peak_bytes": 7516192768
+  },
+  "profile": {
+    "endpoint": "http://127.0.0.1:8876/v1",
+    "model": "Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf",
+    "context": 16384,
+    "output": 2048,
+    "timeout": 1800,
+    "edit_format": "diff"
+  },
+  "tools": {
+    "aider": "aider 0.86.2",
+    "openspec": "2.1.1",
+    "git": "git version 2.56.0",
+    "bwrap": "bubblewrap 0.13.1"
+  },
+  "aider_qualification": {
+    "passed": true,
+    "synthetic": true,
+    "attempts": {
+      "1.1": 2
+    },
+    "completed_task_resume": true,
+    "metrics": {
+      "backend_timings": [
+        {
+          "cache_n": 0,
+          "predicted_ms": 14666.115571000004,
+          "predicted_n": 91,
+          "predicted_per_second": 6.204778597268015,
+          "predicted_per_token_ms": 161.1661051758242,
+          "prompt_ms": 25549.262551999997,
+          "prompt_n": 2195,
+          "prompt_per_second": 85.91246011631655,
+          "prompt_per_token_ms": 11.639755148974942
+        },
+        {
+          "cache_n": 1272,
+          "predicted_ms": 9534.936587000002,
+          "predicted_n": 48,
+          "predicted_per_second": 5.034118429842892,
+          "predicted_per_token_ms": 198.6445122291667,
+          "prompt_ms": 11328.902414,
+          "prompt_n": 955,
+          "prompt_per_second": 84.29766318931591,
+          "prompt_per_token_ms": 11.862725040837697
+        }
+      ],
+      "completion_tokens_reported": 139,
+      "decode_seconds": null,
+      "editor_attempts": 2,
+      "editor_seconds": 67.81,
+      "measured_responses": 2,
+      "prefill_seconds": null,
+      "prompt_tokens_reported": 4422,
+      "request_seconds": 61.264,
+      "responses_with_usage": 2,
+      "scope": "Verified fixture/task outcomes and measured durations; no general model-quality claim",
+      "verification_seconds": 0.504,
+      "verified_tasks": 1
+    }
+  },
+  "opencode": {
+    "version": "1.17.9",
+    "passed": true,
+    "actual_file_tool_edit": true,
+    "returned_paused": true,
+    "terminal_restored": true,
+    "independent_acceptance_passed": true,
+    "manual_checkpoint_verified": true,
+    "seconds": 97.14
+  },
+  "limits": [
+    "Small synthetic tasks only; no claim of general model correctness.",
+    "Linux and regular-file edits/creation only; structural operations are unsupported.",
+    "OpenCode thinking overrides are rejected until their client mapping is qualified."
+  ]
+}

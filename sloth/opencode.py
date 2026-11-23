@@ -38,6 +38,8 @@ def launch_settings(project, value, config):
                            OPENCODE_CONFIG=str(path), OPENCODE_CONFIG_CONTENT=json.dumps(desired),
                            OPENCODE_DISABLE_PROJECT_CONFIG='1', OPENCODE_DISABLE_MODELS_FETCH='1',
                            OPENCODE_DISABLE_AUTOUPDATE='1')
+        environment.pop('OPENCODE_CONFIG_DIR', None)
+        environment.pop('OPENCODE_TUI_CONFIG', None)
         result = subprocess.run([executable, 'debug', 'config'], cwd=project, env=environment,
                                 text=True, capture_output=True, timeout=30)
         if result.returncode:

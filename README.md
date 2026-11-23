@@ -4,7 +4,7 @@ A standalone Linux terminal harness for implementing reviewed OpenSpec tasks wit
 slow local models. Autonomous work uses Aider, independent checks, and separate Git
 worktrees. Interactive mode launches the installed OpenCode TUI.
 
-Implementation is tracked in `openspec/changes/create-sloth-harness/tasks.md`.
+Implementation and verification are tracked in `openspec/changes/create-sloth-harness/tasks.md`.
 This repository's change is authoritative; the Kensei copy is a planning reference.
 
 ## Install and prerequisites
@@ -58,4 +58,39 @@ temporary because this release auto-adds schema metadata; your global settings
 stay untouched. Project OpenCode config overrides are disabled for this scoped
 launch. OpenCode's own interactive tools and permission system apply; the
 autonomous editor sandbox does not extend to that user-controlled session.
+
+## First run with a local model
+
+The example profile matches the Qwen3-Coder-30B Q4_K_M model tested on this laptop.
+Start your separately installed engine with the first GGUF shard or model file:
+
+```sh
+export BMOE_SERVER=/absolute/path/to/bmoe-server
+export SLOTH_GGUF=/absolute/path/to/Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf
+"$BMOE_SERVER" --host 127.0.0.1 --port 8876 --chat-only --auto -m "$SLOTH_GGUF" -c 16384
+```
+
+After it finishes loading, in another terminal:
+
+```sh
+.venv/bin/sloth --config examples/local-coder30.json qualify local-coder30
+.venv/bin/sloth --project /path/to/your/project --config examples/local-coder30.json
+```
+
+Use `curl http://127.0.0.1:8876/v1/models` to confirm the exact served ID. Edit the
+example if your endpoint or model differs. OpenCode's prompt and tool definitions
+need a larger window than the tiny Aider exercise; use at least the measured 16k
+context for this tested combination. The example does not resize a running server.
+
+Prepare the project's reviewed OpenSpec package as described in
+[the planner handoff](docs/planning.md), then select `a` in the dashboard or run:
+
+```sh
+.venv/bin/sloth --project /path/to/your/project --config examples/local-coder30.json run CHANGE --profile local-coder30
+```
+
+See [profiles](docs/profiles.md) for qualification limits and [runs](docs/runs.md)
+for pause, stop, resume, manual repair, and review. Dependencies and tokenizer
+artifacts must be prepared before an offline session; Aider's tokenizer cache is
+kept separately under Sloth's state home. The harness never downloads model weights.
 
