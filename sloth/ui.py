@@ -10,7 +10,7 @@ import math
 
 from .plan import contract, discover, openspec_json
 from .profiles import profile, state_home
-from .state import git, load
+from .state import RunBusy, git, load
 from .control import submit
 
 
@@ -108,6 +108,7 @@ def dashboard(screen, project, config):
     detail = None
     duration = None
     launched = []
+    pending_handoff = None
     message = 'Choose autonomous execution or real OpenCode.'
 
     def changes():
@@ -124,6 +125,16 @@ def dashboard(screen, project, config):
         directory = directories[run_index % len(directories)] if directories else None
         try:
             state = load(directory) if directory else None
+            if pending_handoff:
+                from .handoff import handoff
+                from .opencode import terminal_launch
+                try:
+                    handoff(pending_handoff, lambda work, text: terminal_launch(
+                        screen, work, profile(config, selected_profile), config, text))
+                except RunBusy:
+                    message = 'Waiting for the task boundary before OpenCode; s stops the active attempt.'
+                else:
+                    message, pending_handoff = 'Returned from OpenCode; run remains paused.', None
             lines = ['Sloth', f'Project: {project}', f'Change: {selected_change or "No changes"}',
                      f'Profile: {selected_profile or "No profiles configured"} | Duration: {duration or "unlimited"}', message]
             for process, log in launched[:]:
@@ -202,11 +213,16 @@ def dashboard(screen, project, config):
             elif key == 'o':
                 if not selected_profile:
                     raise ValueError('Select a local model profile before opening OpenCode')
-                from .opencode import terminal_launch
-                terminal_launch(screen, project, profile(config, selected_profile), config)
-                message = 'Returned from OpenCode.'
+                if directory:
+                    pending_handoff = directory
+                    submit(directory, 'pause')
+                    message = 'Preparing paused worktree handoff.'
+                else:
+                    from .opencode import terminal_launch
+                    terminal_launch(screen, project, profile(config, selected_profile), config)
+                    message = 'Returned from OpenCode.'
         except (ValueError, OSError) as exc:
-            message, detail = str(exc), None
+            message, detail, pending_handoff = str(exc), None, None
 
 
 def open_dashboard(project, config):

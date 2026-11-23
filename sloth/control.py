@@ -11,6 +11,12 @@ def submit(directory, action):
     if action not in ('pause', 'stop'):
         raise ValueError('Run control must be pause or stop')
     directory = Path(directory)
+    existing = directory / 'control.json'
+    if action == 'pause' and existing.exists() and (directory / 'state.json').exists():
+        previous = json.loads(existing.read_text())
+        state = json.loads((directory / 'state.json').read_text())
+        if previous.get('action') == 'stop' and previous.get('id') != state.get('control_seen'):
+            return
     request = {'id': uuid.uuid4().hex, 'action': action}
     with tempfile.NamedTemporaryFile('w', dir=directory, prefix='.control-', delete=False) as stream:
         path = Path(stream.name)

@@ -52,3 +52,10 @@ Use `sloth resume RUN --duration 3600` to explicitly grant a new scheduling peri
 For host-supervised unattended work, run the same CLI with `systemd-run --user`
 and `systemd-inhibit`, choosing your own memory/task limits and sleep policy.
 Sloth does not install services or change system-wide sleep settings automatically.
+
+Press `o` on a selected run to hand its worktree to real OpenCode. If a worker is
+active, Sloth requests a task-boundary pause and waits while retaining responsive
+stop controls. The interactive process holds the same run lock, receives a bounded
+task/diff/failure brief, and cannot overlap an autonomous writer. Exiting always
+returns to a paused dashboard; verification is explicit. Without a retained run,
+`o` opens the selected project directly, even when it has no proposal.

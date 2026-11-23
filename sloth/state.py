@@ -14,6 +14,10 @@ from .plan import fingerprint
 from .profiles import state_home
 
 
+class RunBusy(ValueError):
+    pass
+
+
 def git(project, *args, tool='git', strip=True):
     result = subprocess.run([tool, '-C', str(project), '-c', 'core.hooksPath=/dev/null',
                              '-c', 'commit.gpgSign=false', *map(str, args)],
@@ -60,7 +64,7 @@ def lock(directory):
         try:
             fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
-            raise ValueError('Run is owned by another writer; pause it before opening another editor') from exc
+            raise RunBusy('Run is owned by another writer; pause it before opening another editor') from exc
         yield
 
 
