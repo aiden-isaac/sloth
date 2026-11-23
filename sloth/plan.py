@@ -189,8 +189,9 @@ def contract(plan):
     return dict(plan, contract=data, contract_path=path, tasks=tasks)
 
 
-def instructions(root, task):
-    candidates = list(reversed([root, *root.parents]))
+def instructions(root, task, source_root=None):
+    source_root = Path(source_root) if source_root else root
+    candidates = [*reversed(source_root.parents), root]
     for name in task['edit'] + task['read']:
         relative = Path(name)
         candidates.extend(root / parent for parent in reversed(relative.parents) if parent != Path('.'))
@@ -218,7 +219,7 @@ def fingerprint(plan):
         paths.add(metadata)
     all_edit = {name for task in plan['tasks'] for name in task['edit']}
     for task in plan['tasks']:
-        paths.update(instructions(root, task))
+        paths.update(instructions(root, task, plan.get('source_project')))
         paths.update(root / name for name in task['read'] if name not in all_edit)
     hashes = {}
     for path in sorted(paths):

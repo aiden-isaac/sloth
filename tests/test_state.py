@@ -1,6 +1,7 @@
 import os
 from pathlib import Path
 import tempfile
+import subprocess
 import unittest
 from unittest.mock import patch
 
@@ -12,6 +13,10 @@ from test_profiles import VALUE
 
 
 def repository(root):
+    root.mkdir(parents=True, exist_ok=True)
+    subprocess.run(['openspec', 'init', '--tools', 'none', '--no-animation', str(root)],
+                   check=True, capture_output=True)
+    subprocess.run(['openspec', 'new', 'change', 'example'], cwd=root, check=True, capture_output=True)
     plan = contract(package(root))
     git(root, 'init', '-q')
     git(root, 'add', '.')

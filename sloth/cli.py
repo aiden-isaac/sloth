@@ -2,6 +2,7 @@
 import argparse
 from pathlib import Path
 import sys
+import subprocess
 
 from . import __version__
 from .config import load_config
@@ -34,8 +35,15 @@ def main(argv=None):
             raise ValueError(f'Project directory does not exist: {args.project}')
         if args.command == 'run' and args.duration is not None and args.duration <= 0:
             raise ValueError('duration must be positive')
-        raise ValueError('Execution and terminal operations are not implemented yet')
-    except (ValueError, OSError) as exc:
+        if args.command == 'run':
+            if args.duration is not None:
+                raise ValueError('Run-duration control is not implemented yet')
+            from .runner import start
+            result = start(args.project, args.change, args.profile, config)
+            print(f'{result["phase"]}: review branch {result["branch"]}')
+            return 0
+        raise ValueError('This terminal operation is not implemented yet')
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
         print(f'sloth: {exc}', file=sys.stderr)
         return 1
 

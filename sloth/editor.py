@@ -59,7 +59,7 @@ def editor_args(plan, task, value, config, runtime, sock, temporary, feedback=''
                         'base.Coder.max_reflections = 0\nbase.RETRY_TIMEOUT = 0\n'
                         'from aider.main import main\nraise SystemExit(main())\n')
     reads = [plan['project'] / name for name in task['read']]
-    reads.extend(p for p in instructions(plan['project'], task) if p not in reads)
+    reads.extend(p for p in instructions(plan['project'], task, plan.get('source_project')) if p not in reads)
     args = sandbox(plan['project'], task['edit'], config['runtime_paths'], config['tools']['bwrap'])
     args += ['--ro-bind', str(runtime['venv']), str(runtime['venv']),
              '--ro-bind', str(runtime['base']), str(runtime['base_target']),
