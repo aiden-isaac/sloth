@@ -22,6 +22,8 @@ The optional boolean `thinking` maps to BigMoeOnEdge's
 `chat_template_kwargs.enable_thinking`; qualify that setting against the actual
 server before use. Other reasoning controls are unsupported. A profile has to fit
 the context the server actually loaded; changing the JSON cannot enlarge it.
+The initial OpenCode integration rejects `thinking` overrides because that client
+mapping is unverified; select an interactive profile without that field.
 
 Only explicit loopback IP addresses and HTTP are supported. Sloth bypasses ambient
 HTTP proxies and rejects redirects. The served model must match exactly. Engine

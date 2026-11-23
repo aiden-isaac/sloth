@@ -50,3 +50,12 @@ and `q` closes the observer. Status uses text labels, works without color, and h
 a compact view for small terminals. Missing inference telemetry remains labeled
 unavailable rather than turning elapsed time into an invented progress estimate.
 
+`o` gives the terminal to the installed OpenCode 1.17.9 application and restores
+Sloth when it exits. A local profile is required; a ready proposal and Aider
+qualification are not. OpenCode receives temporary Sloth provider settings with
+only the selected local provider enabled. Its writable configuration home is
+temporary because this release auto-adds schema metadata; your global settings
+stay untouched. Project OpenCode config overrides are disabled for this scoped
+launch. OpenCode's own interactive tools and permission system apply; the
+autonomous editor sandbox does not extend to that user-controlled session.
+

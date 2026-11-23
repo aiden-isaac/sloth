@@ -200,7 +200,11 @@ def dashboard(screen, project, config):
                 launched.append(worker(project, config, arguments))
                 message = f'Worker started; launch log: {launched[-1][1]}'
             elif key == 'o':
-                message = 'OpenCode handoff is not implemented yet.'
+                if not selected_profile:
+                    raise ValueError('Select a local model profile before opening OpenCode')
+                from .opencode import terminal_launch
+                terminal_launch(screen, project, profile(config, selected_profile), config)
+                message = 'Returned from OpenCode.'
         except (ValueError, OSError) as exc:
             message, detail = str(exc), None
 
