@@ -3,13 +3,30 @@ import curses
 import hashlib
 from pathlib import Path
 import time
+import subprocess
+import sys
+import uuid
+import math
 
 from .plan import contract, discover, openspec_json
 from .profiles import profile, state_home
 from .state import git, load
+from .control import submit
 
 
-HELP = 'a run | o OpenCode | r resume | v verify | b pause | s stop | d diff | l log | n run | c change | m model | p project | q quit'
+HELP = 'a run | o OpenCode | r resume | v verify | b pause | s stop | t duration | d diff | l log | n run | c change | m model | p project | q quit'
+
+
+def worker(project, config, arguments):
+    directory = state_home() / 'launches'
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    log = directory / (uuid.uuid4().hex + '.log')
+    command = [sys.executable, '-m', 'sloth', '--project', str(project),
+               '--config', config['config_file'], *arguments]
+    with log.open('wb') as stream:
+        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=stream,
+                                   stderr=subprocess.STDOUT, start_new_session=True)
+    return process, log
 
 
 def runs(project):
@@ -59,10 +76,10 @@ def paint(screen, lines, footer=HELP):
     screen.refresh()
 
 
-def input_path(screen, initial):
+def input_text(screen, initial, label='Project path (Ctrl-U clears, Esc cancels):'):
     value = str(initial)
     while True:
-        paint(screen, ['Project path (Ctrl-U clears, Esc cancels):', value], 'Enter select | Esc cancel')
+        paint(screen, [label, value], 'Enter select | Esc cancel')
         try:
             key = screen.get_wch()
         except curses.error:
@@ -70,7 +87,7 @@ def input_path(screen, initial):
         if key == '\x1b':
             return None
         if key in ('\n', '\r'):
-            return Path(value).expanduser().resolve()
+            return value
         if key == '\x15':
             value = ''
         elif key in ('\x7f', '\b', curses.KEY_BACKSPACE):
@@ -89,6 +106,8 @@ def dashboard(screen, project, config):
     profile_names = sorted(config['profiles'])
     model_index = change_index = run_index = scroll = 0
     detail = None
+    duration = None
+    launched = []
     message = 'Choose autonomous execution or real OpenCode.'
 
     def changes():
@@ -106,7 +125,12 @@ def dashboard(screen, project, config):
         try:
             state = load(directory) if directory else None
             lines = ['Sloth', f'Project: {project}', f'Change: {selected_change or "No changes"}',
-                     f'Profile: {selected_profile or "No profiles configured"}', message]
+                     f'Profile: {selected_profile or "No profiles configured"} | Duration: {duration or "unlimited"}', message]
+            for process, log in launched[:]:
+                if process.poll() is not None:
+                    if process.returncode:
+                        message = f'Worker exited {process.returncode}: {tail(log)[-1500:]}'
+                    launched.remove((process, log))
             if state:
                 lines.extend(status_lines(state))
             else:
@@ -127,13 +151,21 @@ def dashboard(screen, project, config):
             elif key == 'n':
                 run_index += 1
             elif key == 'p':
-                selected = input_path(screen, project)
+                selected = input_text(screen, project)
                 if selected is not None:
+                    selected = Path(selected).expanduser().resolve()
                     if not selected.is_dir():
                         raise ValueError(f'Project directory does not exist: {selected}')
                     project = selected
                     change_names = changes()
                     change_index = run_index = 0
+            elif key == 't':
+                value = input_text(screen, duration or '', 'Run duration in seconds; empty means unlimited:')
+                if value is not None:
+                    duration = float(value) if value.strip() else None
+                    if duration is not None and (not math.isfinite(duration) or duration <= 0):
+                        duration = None
+                        raise ValueError('Duration must be positive and finite')
             elif key == 'd' and state:
                 detail = git(state['work'], 'diff', '--no-ext-diff', '--no-textconv', state['base'],
                              tool=config['tools']['git'], strip=False)[-65536:].splitlines() or ['No diff']
@@ -153,9 +185,22 @@ def dashboard(screen, project, config):
                     raise ValueError('Autonomous start requires a reviewed OpenSpec change and local model profile')
                 contract(discover(project, selected_change, config['tools']['openspec']))
                 profile(config, selected_profile)
-                message = 'Plan is ready; worker launch is not implemented yet.'
-            elif key in ('o', 'r', 'v', 'b', 's'):
-                message = 'This run control is not implemented yet.'
+                arguments = ['run', selected_change, '--profile', selected_profile]
+                if duration is not None:
+                    arguments += ['--duration', str(duration)]
+                launched.append(worker(project, config, arguments))
+                message = f'Worker started; launch log: {launched[-1][1]}'
+            elif key in ('b', 's') and directory:
+                submit(directory, 'pause' if key == 'b' else 'stop')
+                message = 'Control requested; waiting for the run writer.'
+            elif key in ('r', 'v') and directory:
+                arguments = ['resume' if key == 'r' else 'verify', str(directory)]
+                if key == 'r' and duration is not None:
+                    arguments += ['--duration', str(duration)]
+                launched.append(worker(project, config, arguments))
+                message = f'Worker started; launch log: {launched[-1][1]}'
+            elif key == 'o':
+                message = 'OpenCode handoff is not implemented yet.'
         except (ValueError, OSError) as exc:
             message, detail = str(exc), None
 

@@ -37,3 +37,18 @@ turns into a successful run merely because every checkbox is checked. For a
 transient failure, `sloth verify RUN` reruns integration without an inference
 request or extra task commit. Each integration check retains its own numbered log.
 Review `git diff BASE...BRANCH` using the comparison base and branch in the summary.
+
+In the dashboard, `a` starts a detached worker, `r` resumes, `v` verifies, `b` asks
+for a pause after the current task, and `s` stops owned active processes promptly.
+These controls also work while inspecting a diff or log. `q` closes the observer;
+it does not terminate a detached runner. Launch errors are retained under
+`sloth/launches` in the same state home.
+
+`t` sets an optional scheduling duration in seconds. The CLI equivalent is
+`sloth --project PATH run CHANGE --profile NAME --duration 3600`. The current task
+can finish within its attempt limits after that duration; no new task is scheduled.
+Use `sloth resume RUN --duration 3600` to explicitly grant a new scheduling period.
+
+For host-supervised unattended work, run the same CLI with `systemd-run --user`
+and `systemd-inhibit`, choosing your own memory/task limits and sleep policy.
+Sloth does not install services or change system-wide sleep settings automatically.

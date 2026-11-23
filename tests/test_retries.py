@@ -16,8 +16,9 @@ class RetryTest(unittest.TestCase):
         plan = contract(package(root / 'work'))
         state = {'version': 1, 'directory': str(root), 'work': str(plan['project']),
                  'project': str(plan['project']), 'phase': 'editing', 'baseline_passed': True,
+                 'change': 'example', 'branch': 'sloth/example/fixture', 'base': 'base', 'head': 'head',
                  'task': '1.1', 'initial_done': [], 'completed': [], 'attempts': {'1.1': 1},
-                 'config': {}, 'profile': VALUE, 'pinned': {}, 'feedback': ''}
+                 'config': {}, 'profile': VALUE, 'pinned': {}, 'feedback': '', 'error': None}
         save(root, state)
         return plan
 
@@ -31,7 +32,7 @@ class RetryTest(unittest.TestCase):
                 stack.enter_context(patch('sloth.runner.' + name, return_value=value))
             if endpoint_error:
                 stack.enter_context(patch('sloth.runner.endpoint_facts', side_effect=ValueError('offline')))
-            def failure(args, log, timeout):
+            def failure(args, log, timeout, control=None):
                 number = load(root)['attempts']['1.1']
                 if changing:
                     (plan['project'] / 'answer.txt').write_text(str(number))

@@ -3,6 +3,7 @@ import argparse
 from pathlib import Path
 import sys
 import subprocess
+import math
 
 from . import __version__
 from .config import load_config
@@ -21,6 +22,8 @@ def parser():
     for name in ('resume', 'verify'):
         command = commands.add_parser(name, help='Resume or independently verify a retained run')
         command.add_argument('run', type=Path)
+        if name == 'resume':
+            command.add_argument('--duration', type=float, help='Explicitly set a new scheduling duration in seconds')
     qualify = commands.add_parser('qualify', help='Qualify a local profile in a disposable Git project')
     qualify.add_argument('profile')
     return cli
@@ -33,18 +36,17 @@ def main(argv=None):
         config = load_config(args.config)
         if not args.project.is_dir():
             raise ValueError(f'Project directory does not exist: {args.project}')
-        if args.command == 'run' and args.duration is not None and args.duration <= 0:
-            raise ValueError('duration must be positive')
+        if args.command in ('run', 'resume') and args.duration is not None:
+            if not math.isfinite(args.duration) or args.duration <= 0:
+                raise ValueError('duration must be positive and finite')
         if args.command == 'run':
-            if args.duration is not None:
-                raise ValueError('Run-duration control is not implemented yet')
             from .runner import start
-            result = start(args.project, args.change, args.profile, config)
+            result = start(args.project, args.change, args.profile, config, args.duration)
             print(f'{result["phase"]}: review branch {result["branch"]}')
             return 0
         if args.command == 'resume':
             from .runner import resume
-            result = resume(args.run, config if args.config else None)
+            result = resume(args.run, config if args.config else None, args.duration)
             print(f'{result["phase"]}: review branch {result["branch"]}')
             return 0
         if args.command == 'verify':

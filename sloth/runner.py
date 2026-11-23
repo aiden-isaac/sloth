@@ -5,6 +5,8 @@ from pathlib import Path
 import tempfile
 import subprocess
 import re
+import math
+import time
 
 from .editor import editor_args, execute, prepare_aider, prompt
 from .isolation import sandbox
@@ -13,6 +15,7 @@ from .profiles import endpoint_facts, preflight, profile, state_home
 from .relay import Relay
 from .state import create, git, load, lock, save
 from .config import load_config
+from .control import poll as poll_control
 
 
 def work_plan(state):
@@ -45,7 +48,7 @@ def check(plan, args, state, log, phase='checking'):
     save(state['directory'], state)
     command = sandbox(plan['project'], runtime_paths=state['config']['runtime_paths'],
                       bwrap=state['config']['tools']['bwrap']) + ['--', *args]
-    result = execute(command, log, state['profile']['timeout'])
+    result = execute(command, log, state['profile']['timeout'], control=lambda: poll_control(state))
     state['last_check'] = dict(result, argv=args, log=str(log))
     save(state['directory'], state)
     return result['exit'] if result['outcome'] == 'completed' else -1
@@ -184,10 +187,23 @@ def integration(plan, state):
     summary(state)
 
 
+def boundary_pause(state):
+    poll_control(state)
+    deadline = state.get('deadline')
+    if state.get('stop_requested') or state.get('pause_requested') or (deadline and time.time() >= deadline):
+        reason = 'Run duration reached; set a new duration explicitly to continue' if deadline and time.time() >= deadline else 'Requested pause/stop'
+        state.update(resume_phase=state['phase'], phase='paused', error=reason)
+        save(state['directory'], state)
+        summary(state)
+        return True
+    return False
+
+
 def drive(directory):
     directory = Path(directory).resolve()
     with lock(directory):
         state = load(directory)
+        state.update(pause_requested=False, stop_requested=False)
         try:
             plan = work_plan(state)
             reconcile(plan, state)
@@ -199,6 +215,8 @@ def drive(directory):
             for task in plan['tasks']:
                 if task['id'] in state['initial_done'] + state['completed']:
                     continue
+                if boundary_pause(state):
+                    return state
                 state['task'] = task['id']
                 check_pinned(plan, state['pinned'])
                 for name in task['edit']:
@@ -222,7 +240,8 @@ def drive(directory):
                         with Relay(sock, state['profile'], evidence):
                             args = editor_args(plan, task, state['profile'], state['config'], runtime,
                                                sock, temporary, state['feedback'])
-                            result = execute(args, logs / f'{number}.aider.log', state['profile']['timeout'])
+                            result = execute(args, logs / f'{number}.aider.log', state['profile']['timeout'],
+                                             control=lambda: poll_control(state))
                     state['editor_result'] = result
                     state['request_evidence'] = evidence
                     (logs / f'{number}.request.json').write_text(json.dumps(evidence, indent=2))
@@ -256,7 +275,8 @@ def drive(directory):
                         raise ValueError(f'Attempt paused: {kind}; inspect evidence before an explicit resume')
                 else:
                     raise ValueError(f'Task {task["id"]} exhausted three attempts; inspect {logs}')
-            integration(plan, state)
+            if not boundary_pause(state):
+                integration(plan, state)
         except (ValueError, OSError, subprocess.SubprocessError, KeyboardInterrupt) as exc:
             state.update(resume_phase=state['phase'], phase='paused', error=str(exc) or 'Interrupted by user')
             save(directory, state)
@@ -265,17 +285,26 @@ def drive(directory):
         return state
 
 
-def start(project, change, profile_name, config):
+def set_duration(state, seconds):
+    if seconds is not None:
+        if type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds <= 0:
+            raise ValueError('Run duration must be a positive finite number of seconds')
+        state['deadline'] = time.time() + seconds
+        save(state['directory'], state)
+
+
+def start(project, change, profile_name, config, duration=None):
     plan = contract(discover(project, change, config['tools']['openspec']))
     value = profile(config, profile_name)
     facts = preflight(value, config, state_home())
     prepare_aider(config, state_home() / 'tokenizers')
-    directory, _ = create(plan, profile_name, value, facts, config)
+    directory, state = create(plan, profile_name, value, facts, config)
+    set_duration(state, duration)
     print(f'Run directory: {directory}', flush=True)
     return drive(directory)
 
 
-def resume(directory, config=None):
+def resume(directory, config=None, duration=None):
     state = load(directory)
     current = config if config is not None else load_config(state['config'].get('config_file'))
     value = profile(current, state['profile_name'])
@@ -284,6 +313,10 @@ def resume(directory, config=None):
     facts = preflight(value, current, state_home())
     if facts != state['identity']:
         raise ValueError('Installed tools or served model/context changed; use a newly qualified run')
+    if duration is not None:
+        with lock(directory):
+            state = load(directory)
+            set_duration(state, duration)
     return drive(directory)
 
 
