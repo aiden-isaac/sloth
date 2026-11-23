@@ -94,6 +94,7 @@ def create(plan, profile_name, value, facts, config, run_id=None):
              'identity': facts, 'config': config, 'pinned': pinned,
              'plan_digest': hashlib.sha256(json.dumps(pinned, sort_keys=True).encode()).hexdigest(),
              'initial_done': [task['id'] for task in plan['tasks'] if task['done']],
+             'total_tasks': len(plan['tasks']),
              'completed': [], 'attempts': {}, 'phase': 'preflight', 'task': None,
              'started_at': time.time(), 'last_check': None, 'feedback': '', 'error': None}
     save(directory, state)

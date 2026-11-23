@@ -41,3 +41,12 @@ Verification uses a separate offline scratch overlay. Git controls and private
 home directories are hidden. Additional `runtime_paths` are explicitly mounted
 read-only; provide narrow dependency directories, never a home directory or `/`.
 
+## Dashboard
+
+Run `sloth --project PATH` in a terminal. `p` selects a project, `c` cycles changes,
+`m` cycles profiles, and `n` cycles retained runs. `d` inspects the current diff,
+`l` opens the latest retained log, arrows/Page Up/Page Down scroll, Escape returns,
+and `q` closes the observer. Status uses text labels, works without color, and has
+a compact view for small terminals. Missing inference telemetry remains labeled
+unavailable rather than turning elapsed time into an invented progress estimate.
+

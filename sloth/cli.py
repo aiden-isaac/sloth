@@ -52,6 +52,12 @@ def main(argv=None):
             result = verify(args.run)
             print(f'{result["phase"]}: review {result["base"]}...{result["branch"]}; logs {result["directory"]}')
             return 0
+        if args.command is None:
+            if not sys.stdin.isatty() or not sys.stdout.isatty():
+                raise ValueError('The dashboard needs a terminal; use sloth --help for headless commands')
+            from .ui import open_dashboard
+            open_dashboard(args.project, config)
+            return 0
         raise ValueError('This terminal operation is not implemented yet')
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         print(f'sloth: {exc}', file=sys.stderr)
