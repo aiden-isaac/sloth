@@ -1,0 +1,41 @@
+"""Command-line entry point; execution and UI share the same operations."""
+import argparse
+from pathlib import Path
+import sys
+
+from . import __version__
+from .config import load_config
+
+
+def parser():
+    cli = argparse.ArgumentParser(description='Verified OpenSpec tasks for slow local models')
+    cli.add_argument('--version', action='version', version=__version__)
+    cli.add_argument('--project', type=Path, default=Path.cwd())
+    cli.add_argument('--config', type=Path, help='Sloth JSON configuration (external tools and profiles)')
+    commands = cli.add_subparsers(dest='command')
+    run = commands.add_parser('run', help='Implement a reviewed change on a separate worktree')
+    run.add_argument('change')
+    run.add_argument('--profile', required=True)
+    run.add_argument('--duration', type=float, help='Stop scheduling new tasks after this many seconds')
+    for name in ('resume', 'verify'):
+        command = commands.add_parser(name, help='Resume or independently verify a retained run')
+        command.add_argument('run', type=Path)
+    qualify = commands.add_parser('qualify', help='Qualify a local profile in a disposable Git project')
+    qualify.add_argument('profile')
+    return cli
+
+
+def main(argv=None):
+    cli = parser()
+    args = cli.parse_args(argv)
+    try:
+        config = load_config(args.config)
+        if not args.project.is_dir():
+            raise ValueError(f'Project directory does not exist: {args.project}')
+        if args.command == 'run' and args.duration is not None and args.duration <= 0:
+            raise ValueError('duration must be positive')
+        raise ValueError('Execution and terminal operations are not implemented yet')
+    except (ValueError, OSError) as exc:
+        print(f'sloth: {exc}', file=sys.stderr)
+        return 1
+

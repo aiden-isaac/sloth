@@ -5,7 +5,7 @@ These tasks target the standalone Sloth project. Kensei is a read-only reference
 ## 1. Standalone foundation
 
 - [x] 1.1 Establish `~/Projects/sloth` as a separate Git project on implementation, initialize its OpenSpec root through the CLI, scaffold `create-sloth-harness`, and transfer this reviewed plan while preserving task IDs; verify `openspec context --json` and strict change validation resolve to Sloth and Kensei's working files are unchanged.
-- [ ] 1.2 Add the minimal Python package/entry point, explicit external-tool configuration, and CLI commands described in the design; verify installation and `sloth --help` from outside the source tree without importing Kensei or requiring a sibling Strata checkout, and document the Linux prerequisites and supported tool versions.
+- [x] 1.2 Add the minimal Python package/entry point, explicit external-tool configuration, and CLI commands described in the design; verify installation and `sloth --help` from outside the source tree without importing Kensei or requiring a sibling Strata checkout, and document the Linux prerequisites and supported tool versions.
 
 ## 2. Reviewed plan readiness
 
