@@ -12,6 +12,7 @@ from .plan import TASK, baseline, check_pinned, contract, discover, task_path
 from .profiles import endpoint_facts, preflight, profile, state_home
 from .relay import Relay
 from .state import create, git, load, lock, save
+from .config import load_config
 
 
 def work_plan(state):
@@ -23,8 +24,8 @@ def work_plan(state):
 
 def changed_files(plan, state):
     tool = state['config']['tools']['git']
-    tracked = git(plan['project'], 'diff', '--name-only', '-z', 'HEAD', tool=tool)
-    untracked = git(plan['project'], 'ls-files', '--others', '--exclude-standard', '-z', tool=tool)
+    tracked = git(plan['project'], 'diff', '--name-only', '-z', 'HEAD', tool=tool, strip=False)
+    untracked = git(plan['project'], 'ls-files', '--others', '--exclude-standard', '-z', tool=tool, strip=False)
     return set(filter(None, (tracked + '\0' + untracked).split('\0')))
 
 
@@ -75,12 +76,75 @@ def checkpoint(plan, task, state, attempt, manual=False):
     provenance = (f'Sloth-Run: {state["run_id"]}\nSloth-Task: {task["id"]}\n'
                   f'Sloth-Plan: {state["plan_digest"]}\nSloth-Profile: {profile_id}\n'
                   f'Sloth-Attempt: {attempt}\nSloth-Author: {"manual" if manual else "model"}')
+    state['pending_commit'] = {'parent': state['head'], 'task': task['id'],
+                               'tree': git(plan['project'], 'write-tree', tool=tool),
+                               'provenance': provenance}
+    save(state['directory'], state)
     git(plan['project'], '-c', 'user.name=Sloth Harness', '-c', 'user.email=sloth@localhost',
         'commit', '-m', f'{task["id"]} {task["title"]}', '-m', provenance, tool=tool)
     state['head'] = git(plan['project'], 'rev-parse', 'HEAD', tool=tool)
     state['completed'].append(task['id'])
+    state.pop('pending_commit', None)
     state.update(phase='checkpointed', feedback='', error=None)
     save(state['directory'], state)
+
+
+def reconcile(plan, state):
+    root, tool = plan['project'], state['config']['tools']['git']
+    head = git(root, 'rev-parse', 'HEAD', tool=tool)
+    if git(root, 'branch', '--show-current', tool=tool) != state['branch']:
+        raise ValueError('Worktree is no longer on the recorded run branch')
+    pending = state.get('pending_commit')
+    phase = state.get('resume_phase') if state['phase'] == 'paused' else state['phase']
+    if head != state['head']:
+        if not pending or phase != 'checkpoint':
+            raise ValueError('Unexpected HEAD; refusing to adopt or reset unknown history')
+        parent = git(root, 'rev-parse', 'HEAD^', tool=tool)
+        tree = git(root, 'rev-parse', 'HEAD^{tree}', tool=tool)
+        message = git(root, 'log', '-1', '--format=%B', tool=tool)
+        if (parent != pending['parent'] or parent != state['head'] or tree != pending['tree']
+                or pending['provenance'] not in message):
+            raise ValueError('Unexpected commit does not match the durable checkpoint intent')
+        state['head'] = head
+        state['completed'].append(pending['task'])
+        state.pop('pending_commit', None)
+        state.update(phase='checkpointed', feedback='', error=None)
+        save(state['directory'], state)
+        phase = 'checkpointed'
+    task = next((t for t in plan['tasks'] if t['id'] == state.get('task')), None)
+    staged = set(filter(None, git(root, 'diff', '--cached', '--name-only', '-z', tool=tool, strip=False).split('\0')))
+    if phase == 'checkpoint' and task and head == state['head']:
+        checklist = str(plan['tasks_path'].relative_to(root))
+        expected = git(root, 'show', f'HEAD:{checklist}', tool=tool, strip=False)
+        completed = TASK.sub(lambda m: m[1] + ('x' if m[4] == task['id'] else m[2]) + m[3], expected)
+        if plan['tasks_path'].read_text() not in (expected, completed):
+            raise ValueError('Unexpected checklist edits during checkpoint recovery')
+        if staged - set(task['edit']) - {checklist}:
+            raise ValueError('Unexpected index entries during checkpoint recovery')
+        if pending and git(root, 'write-tree', tool=tool) != pending['tree']:
+            raise ValueError('Index differs from the durable checkpoint intent')
+        git(root, 'restore', '--source=HEAD', '--staged', '--worktree', '--', checklist, tool=tool)
+        state.pop('pending_commit', None)
+        phase = 'checking'
+    elif staged:
+        raise ValueError('Unexpected staged changes; inspect the run index')
+    expected_done = set(state['initial_done'] + state['completed'])
+    actual_done = {m[4] for m in TASK.finditer(plan['tasks_path'].read_text()) if m[2].lower() == 'x'}
+    if expected_done != actual_done:
+        raise ValueError('Checklist completion differs from reviewed starting state and verified checkpoints')
+    dirty = changed_files(plan, state)
+    if dirty and (task is None or dirty - set(task['edit']) or phase in ('ready', 'checkpointed')):
+        raise ValueError('Unexpected dirty worktree files during recovery: ' + ', '.join(sorted(dirty)))
+    if task and task['id'] not in expected_done and phase == 'checking':
+        allowed_diff(plan, task, state)
+        if check(plan, task['check'], state, Path(state['directory']) / 'recovery.check.log') == 0:
+            checkpoint(plan, task, state, state['attempts'].get(task['id'], 0))
+        else:
+            state.update(phase='repair', feedback='Interrupted check was rerun and failed; see recovery.check.log')
+            save(state['directory'], state)
+    elif phase == 'editing':
+        state.update(phase='repair', feedback='Prior editor attempt was interrupted and remains counted; inspect its log.')
+        save(state['directory'], state)
 
 
 def failure_kind(result, evidence, checked, feedback):
@@ -105,6 +169,7 @@ def drive(directory):
         state = load(directory)
         try:
             plan = work_plan(state)
+            reconcile(plan, state)
             runtime = prepare_aider(state['config'], state_home() / 'tokenizers')
             if not state.get('baseline_passed'):
                 baseline(plan, lambda args: check(plan, args, state, directory / 'baseline.log', 'baseline'))
@@ -189,4 +254,16 @@ def start(project, change, profile_name, config):
     prepare_aider(config, state_home() / 'tokenizers')
     directory, _ = create(plan, profile_name, value, facts, config)
     print(f'Run directory: {directory}', flush=True)
+    return drive(directory)
+
+
+def resume(directory, config=None):
+    state = load(directory)
+    current = config if config is not None else load_config(state['config'].get('config_file'))
+    value = profile(current, state['profile_name'])
+    if value != state['profile']:
+        raise ValueError('Profile changed; qualify it and start a new reviewed run')
+    facts = preflight(value, current, state_home())
+    if facts != state['identity']:
+        raise ValueError('Installed tools or served model/context changed; use a newly qualified run')
     return drive(directory)

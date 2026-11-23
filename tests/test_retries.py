@@ -26,7 +26,8 @@ class RetryTest(unittest.TestCase):
             root = Path(folder)
             plan = self.setup_run(root)
             for name, value in [('work_plan', plan), ('prepare_aider', {}), ('editor_args', []),
-                                ('allowed_diff', None), ('check_pinned', None), ('endpoint_facts', {})]:
+                                ('allowed_diff', None), ('check_pinned', None), ('endpoint_facts', {}),
+                                ('reconcile', None)]:
                 stack.enter_context(patch('sloth.runner.' + name, return_value=value))
             if endpoint_error:
                 stack.enter_context(patch('sloth.runner.endpoint_facts', side_effect=ValueError('offline')))

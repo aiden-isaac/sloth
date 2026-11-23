@@ -23,3 +23,10 @@ a separate three-probe bound and do not consume an editor attempt. Ambiguous
 in-flight failures, explicit deadline expiry, and refused requests pause for
 inspection rather than silently repeating a costly request. Failure classification
 is limited to observed evidence; unknown editor failures remain labeled unknown.
+
+Before committing, Sloth saves the intended parent, tree, task, and provenance.
+A restart can recognize that exact commit if the final state write was interrupted.
+Interrupted checks and known precommit staging are reverified without another model
+call. Unknown commits, index entries, plan changes, and unexplained checklist edits
+pause for inspection; Sloth does not reset or silently adopt them. `resume` also
+rechecks the current profile, installed tools, server identity, and qualification.

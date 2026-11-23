@@ -14,13 +14,13 @@ from .plan import fingerprint
 from .profiles import state_home
 
 
-def git(project, *args, tool='git'):
+def git(project, *args, tool='git', strip=True):
     result = subprocess.run([tool, '-C', str(project), '-c', 'core.hooksPath=/dev/null',
                              '-c', 'commit.gpgSign=false', *map(str, args)],
                             text=True, capture_output=True, timeout=30)
     if result.returncode:
         raise ValueError(f'Git {args[0]} failed: {result.stderr.strip()}')
-    return result.stdout.strip()
+    return result.stdout.strip() if strip else result.stdout
 
 
 def save(directory, data):

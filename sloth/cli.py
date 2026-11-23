@@ -42,6 +42,11 @@ def main(argv=None):
             result = start(args.project, args.change, args.profile, config)
             print(f'{result["phase"]}: review branch {result["branch"]}')
             return 0
+        if args.command == 'resume':
+            from .runner import resume
+            result = resume(args.run, config if args.config else None)
+            print(f'{result["phase"]}: review branch {result["branch"]}')
+            return 0
         raise ValueError('This terminal operation is not implemented yet')
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         print(f'sloth: {exc}', file=sys.stderr)

@@ -25,5 +25,5 @@ def load_config(path=None):
     paths = data.get('runtime_paths', [])
     if not isinstance(paths, list) or not all(isinstance(p, str) and Path(p).is_absolute() for p in paths):
         raise ValueError('runtime_paths must contain absolute dependency paths')
-    return {'tools': tools, 'profiles': profiles, 'runtime_paths': paths}
+    return {'tools': tools, 'profiles': profiles, 'runtime_paths': paths, 'config_file': str(path.resolve())}
 
