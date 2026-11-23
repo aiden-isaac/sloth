@@ -2,6 +2,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+import os
 
 from sloth.isolation import sandbox
 
@@ -35,6 +36,11 @@ class IsolationTest(unittest.TestCase):
 
     def test_refuses_unsafe_bindings(self):
         with tempfile.TemporaryDirectory() as folder:
-            for name in ('/', str(Path.home()), '/tmp', '/missing-dependency'):
+            for name in ('/', str(Path.home()), '/tmp', '/missing-dependency', '/usr/../' + str(Path.home()).lstrip('/')):
                 with self.subTest(name=name), self.assertRaises(ValueError):
                     sandbox(Path(folder), runtime_paths=[name])
+            root = Path(folder)
+            (root / 'file').write_text('original')
+            os.link(root / 'file', root / 'linked')
+            with self.assertRaisesRegex(ValueError, 'hard-linked'):
+                sandbox(root, ['file'])

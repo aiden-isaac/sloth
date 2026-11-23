@@ -65,7 +65,6 @@ def main(argv=None):
             from .ui import open_dashboard
             open_dashboard(args.project, config)
             return 0
-        raise ValueError('This terminal operation is not implemented yet')
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         print(f'sloth: {exc}', file=sys.stderr)
         return 1

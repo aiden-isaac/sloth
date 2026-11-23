@@ -170,6 +170,7 @@ def contract(plan):
             raise ValueError(f'{key}: expected edit/read/acceptance/check; structural operations are unsupported')
         if not isinstance(task['acceptance'], str) or not task['acceptance'].strip():
             raise ValueError(f'{key}: behavioral acceptance criteria are required')
+        normalized_paths = {}
         for field in ('edit', 'read'):
             paths = task[field]
             if not isinstance(paths, list) or (field == 'edit' and not paths):
@@ -179,13 +180,16 @@ def contract(plan):
                 p = task_path(root, name, exists=field == 'read').relative_to(root)
                 if p in normalized:
                     raise ValueError(f'{key}: duplicate {field} path: {name}')
-                if field == 'edit' and (p in protected or p.parts[0].startswith('.') or p.parts[0] == 'openspec'):
+                if field == 'edit' and (p in protected or '.git' in p.parts or p.parts[0].startswith('.') or p.parts[0] == 'openspec'):
                     raise ValueError(f'{key}: protected edit path: {name}')
+                if field == 'edit' and (root / p).exists() and (root / p).stat().st_nlink > 1:
+                    raise ValueError(f'{key}: hard-linked editable files are unsupported: {name}')
                 normalized.append(p)
-        if set(task['edit']) & set(task['read']):
+            normalized_paths[field] = [str(p) for p in normalized]
+        if set(normalized_paths['edit']) & set(normalized_paths['read']):
             raise ValueError(f'{key}: editable files cannot also be read-only inputs')
         argv(task['check'], f'{key} check')
-        tasks.append(dict(task, id=key, title=match[5].strip(), done=match[2].lower() == 'x'))
+        tasks.append(dict(task, **normalized_paths, id=key, title=match[5].strip(), done=match[2].lower() == 'x'))
     return dict(plan, contract=data, contract_path=path, tasks=tasks)
 
 

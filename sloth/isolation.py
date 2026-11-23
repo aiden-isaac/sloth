@@ -20,12 +20,14 @@ def sandbox(work, editable=(), runtime_paths=(), bwrap='bwrap'):
         args += ['--ro-bind', '/dev/null', '/project/.git']
     for name in editable:
         path = task_path(work, name, True)
+        if path.stat().st_nlink > 1:
+            raise ValueError(f'Cannot persist a hard-linked file: {name}')
         if path.relative_to(work).parts[0].startswith('.'):
             raise ValueError(f'Cannot persist protected path: {name}')
         args += ['--bind', str(path), '/project/' + str(path.relative_to(work))]
     for name in dict.fromkeys(map(str, runtime_paths)):
         path = Path(name)
-        if (not path.is_absolute() or path.is_symlink() or not path.exists()
+        if (not path.is_absolute() or path != path.resolve() or not path.exists()
                 or Path.home().is_relative_to(path)
                 or any(path == parent or path.is_relative_to(parent)
                        for parent in map(Path, ('/project', '/tmp', '/proc', '/dev', '/home/runner')))):

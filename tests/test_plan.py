@@ -1,4 +1,5 @@
 import copy
+import os
 import json
 from pathlib import Path
 import subprocess
@@ -108,10 +109,21 @@ class ContractTest(unittest.TestCase):
         root = self.plan['project']
         (root / 'linked').symlink_to(root)
         for name in ('check.py', '../escape', '/etc/passwd', '.git/config',
-                     'openspec/changes/example/design.md', 'linked/answer.txt', '.'):
+                     'src/.git/config', 'openspec/changes/example/design.md', 'linked/answer.txt', '.'):
             self.data['tasks']['1.1']['edit'] = [name]
             with self.subTest(name=name), self.assertRaises(ValueError):
                 self.load()
+
+    def test_normalized_read_edit_overlap_is_rejected(self):
+        self.data['tasks']['1.1']['read'] = ['./answer.txt']
+        with self.assertRaisesRegex(ValueError, 'read-only'):
+            self.load()
+
+    def test_hard_linked_edits_cannot_modify_another_path(self):
+        root = self.plan['project']
+        os.link(root / 'answer.txt', root / 'another-path')
+        with self.assertRaisesRegex(ValueError, 'hard-linked'):
+            self.load()
 
     def test_duplicate_unmapped_and_structural_tasks(self):
         self.plan['tasks_path'].write_text('- [ ] 1.1 First\n- [ ] 1.1 Duplicate\n')

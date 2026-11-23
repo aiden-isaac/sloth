@@ -25,6 +25,10 @@ class ModelHandler(BaseHTTPRequestHandler):
             return self.reply({'input_tokens': 200})
         self.server.messages.append(data)
         index = len(self.server.messages) - 1
+        gate = getattr(self.server, 'gate', None)
+        if gate is not None and index == 0:
+            self.server.started.set()
+            gate.wait(timeout=40)
         filename, old, new = self.server.patches[min(index, len(self.server.patches) - 1)]
         self.reply({'id': 'fixture', 'object': 'chat.completion', 'created': 1, 'model': 'test-model',
                     'choices': [{'index': 0, 'finish_reason': 'stop', 'message': {'role': 'assistant',

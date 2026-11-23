@@ -33,6 +33,8 @@ dependencies before starting. `edit` lists exact regular files, including files
 that do not exist yet. Deletion, directory moves, and symlink operations are
 unsupported. Read-only files must already exist. Applicable ancestor/scoped
 `AGENTS.md` instructions are included automatically and remain protected.
+Editable files cannot be hard-linked to another path, because a write would also
+change that other name outside the declared edit set.
 
 The baseline checks existing repository health. Task acceptance is allowed to fail
 until its behavior is implemented. Never make the new behavior's initially failing

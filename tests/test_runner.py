@@ -8,6 +8,7 @@ from unittest.mock import patch
 from sloth.config import load_config
 from sloth.runner import drive
 from sloth.state import create, git, load
+from sloth.profiles import state_home
 from model import server
 from test_profiles import VALUE
 from test_state import repository
@@ -15,6 +16,7 @@ from test_state import repository
 
 class RunnerTest(unittest.TestCase):
     def test_real_aider_independent_rejection_then_checkpoint(self):
+        tokenizer_source = state_home() / 'tokenizers'
         with tempfile.TemporaryDirectory() as folder, server() as api:
             root = Path(folder)
             with patch.dict(os.environ, {'XDG_STATE_HOME': str(root / 'state')}):
@@ -41,9 +43,7 @@ class RunnerTest(unittest.TestCase):
                 thread.start()
                 # Tokenizer data is a prepared dependency, shared read-only by the editor.
                 import shutil
-                from sloth.profiles import state_home
-                source = Path.home() / '.local/state/sloth/tokenizers'
-                shutil.copytree(source, state_home() / 'tokenizers', dirs_exist_ok=True)
+                shutil.copytree(tokenizer_source, state_home() / 'tokenizers', dirs_exist_ok=True)
                 try:
                     result = drive(directory)
                     self.assertEqual(result['phase'], 'ready')
