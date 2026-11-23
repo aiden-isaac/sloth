@@ -5,6 +5,7 @@ import re
 import subprocess
 
 SAFE_CHANGE = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9_-]*')
+TASK = re.compile(r'^([ \t]*- \[)([ xX])(\] (\d+(?:\.\d+)+)\s+([^\n]+))$', re.M)
 
 
 def openspec_json(project, tool, *args):
@@ -92,4 +93,97 @@ def discover(project, change, tool='openspec'):
         raise ValueError(f'OpenSpec validation failed: {items}')
     return {'project': project, 'change': change, 'change_root': change_root,
             'artifacts': files, 'tasks_path': files['tasks'][0]}
+
+
+def task_path(root, name, exists=False):
+    if not isinstance(name, str) or not name or '\x00' in name:
+        raise ValueError(f'Invalid task path: {name!r}')
+    relative = Path(name)
+    if relative.is_absolute() or '..' in relative.parts or relative == Path('.'):
+        raise ValueError(f'Invalid task path: {name}')
+    path = root / relative
+    current = root
+    for part in relative.parts:
+        current /= part
+        if current.is_symlink():
+            raise ValueError(f'Symlink task path: {name}')
+    if not path.resolve().is_relative_to(root.resolve()):
+        raise ValueError(f'Task path escapes project: {name}')
+    if path.exists() and not path.is_file():
+        raise ValueError(f'Task path must be a regular file: {name}')
+    if exists and not path.is_file():
+        raise ValueError(f'Missing required task input: {name}')
+    return path
+
+
+def argv(value, label):
+    if (not isinstance(value, list) or not value
+            or not all(isinstance(arg, str) and arg and '\x00' not in arg for arg in value)):
+        raise ValueError(f'{label} must be a nonempty argv of strings')
+    return value
+
+
+def unique_object(pairs):
+    value = {}
+    for key, entry in pairs:
+        if key in value:
+            raise ValueError(f'Duplicate JSON key: {key}')
+        value[key] = entry
+    return value
+
+
+def contract(plan):
+    root = plan['project']
+    path = plan['change_root'] / 'runner.json'
+    data = json.loads(path.read_text(), object_pairs_hook=unique_object)
+    fields = {'version', 'planning_review', 'verify_files', 'baseline_check', 'final_check', 'tasks'}
+    if not isinstance(data, dict) or set(data) != fields or type(data.get('version')) is not int or data['version'] != 1:
+        raise ValueError('runner.json requires version 1 and exactly the documented fields')
+    review = data['planning_review']
+    if (not isinstance(review, dict) or set(review) != {'planner_model', 'reviewed_by'}
+            or not all(isinstance(v, str) and v.strip() for v in review.values())):
+        raise ValueError('Supply planning_review planner_model and reviewed_by from the smarter planner')
+    text = plan['tasks_path'].read_text()
+    matches = list(TASK.finditer(text))
+    ids = [match[4] for match in matches]
+    if (not ids or len(ids) != len(set(ids))
+            or len(re.findall(r'(?m)^\s*- \[', text)) != len(ids)):
+        raise ValueError('Use unique numbered task checkboxes: - [ ] 1.1 Title')
+    if not isinstance(data['tasks'], dict) or set(data['tasks']) != set(ids):
+        raise ValueError('Task IDs and runner.json entries must match exactly')
+    verify = data['verify_files']
+    if not isinstance(verify, list) or not verify or len(verify) != len(set(map(str, verify))):
+        raise ValueError('verify_files must list unique trusted verification inputs')
+    protected = {task_path(root, name, True).relative_to(root) for name in verify}
+    for files in plan['artifacts'].values():
+        protected.update(p.relative_to(root) for p in files)
+    protected.add(path.relative_to(root))
+    protected.update(p.relative_to(root) for p in root.rglob('AGENTS.md') if '.git' not in p.parts)
+    for name in ('baseline_check', 'final_check'):
+        argv(data[name], name)
+    tasks = []
+    for match in matches:
+        key = match[4]
+        task = data['tasks'][key]
+        if not isinstance(task, dict) or set(task) != {'edit', 'read', 'acceptance', 'check'}:
+            raise ValueError(f'{key}: expected edit/read/acceptance/check; structural operations are unsupported')
+        if not isinstance(task['acceptance'], str) or not task['acceptance'].strip():
+            raise ValueError(f'{key}: behavioral acceptance criteria are required')
+        for field in ('edit', 'read'):
+            paths = task[field]
+            if not isinstance(paths, list) or (field == 'edit' and not paths):
+                raise ValueError(f'{key}: {field} must be a list of paths')
+            normalized = []
+            for name in paths:
+                p = task_path(root, name, exists=field == 'read').relative_to(root)
+                if p in normalized:
+                    raise ValueError(f'{key}: duplicate {field} path: {name}')
+                if field == 'edit' and (p in protected or p.parts[0].startswith('.') or p.parts[0] == 'openspec'):
+                    raise ValueError(f'{key}: protected edit path: {name}')
+                normalized.append(p)
+        if set(task['edit']) & set(task['read']):
+            raise ValueError(f'{key}: editable files cannot also be read-only inputs')
+        argv(task['check'], f'{key} check')
+        tasks.append(dict(task, id=key, title=match[5].strip(), done=match[2].lower() == 'x'))
+    return dict(plan, contract=data, contract_path=path, tasks=tasks)
 

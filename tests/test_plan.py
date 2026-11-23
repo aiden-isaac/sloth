@@ -6,7 +6,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from sloth.plan import discover, openspec_json
+from sloth.plan import contract, discover, openspec_json
+from helpers import package
 
 
 class DiscoveryTest(unittest.TestCase):
@@ -75,3 +76,59 @@ class DiscoveryTest(unittest.TestCase):
         self.status['artifactPaths']['tasks']['existingOutputPaths'] = ['/etc/passwd']
         with self.assertRaisesRegex(ValueError, 'outside'):
             self.discover()
+
+
+class ContractTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.plan = package(self.temp.name)
+        self.path = self.plan['change_root'] / 'runner.json'
+        self.data = json.loads(self.path.read_text())
+
+    def load(self):
+        self.path.write_text(json.dumps(self.data))
+        return contract(self.plan)
+
+    def test_existing_and_new_regular_files(self):
+        self.data['tasks']['1.1']['edit'].append('new/fresh.py')
+        self.assertEqual(self.load()['tasks'][0]['id'], '1.1')
+        self.assertFalse((self.plan['project'] / 'new').exists())
+
+    def test_invalid_contracts(self):
+        original = copy.deepcopy(self.data)
+        for field, value in [('version', True), ('planning_review', {}), ('tasks', {}),
+                             ('verify_files', []), ('baseline_check', 'python3 check.py')]:
+            self.data = copy.deepcopy(original)
+            self.data[field] = value
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.load()
+
+    def test_unsafe_and_protected_paths(self):
+        root = self.plan['project']
+        (root / 'linked').symlink_to(root)
+        for name in ('check.py', '../escape', '/etc/passwd', '.git/config',
+                     'openspec/changes/example/design.md', 'linked/answer.txt', '.'):
+            self.data['tasks']['1.1']['edit'] = [name]
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                self.load()
+
+    def test_duplicate_unmapped_and_structural_tasks(self):
+        self.plan['tasks_path'].write_text('- [ ] 1.1 First\n- [ ] 1.1 Duplicate\n')
+        with self.assertRaisesRegex(ValueError, 'unique'):
+            self.load()
+        self.plan['tasks_path'].write_text('- [ ] 1.2 Missing mapping\n')
+        with self.assertRaisesRegex(ValueError, 'match'):
+            self.load()
+        self.plan['tasks_path'].write_text('- [ ] 1.1 First\n')
+        self.data['tasks']['1.1']['delete'] = ['answer.txt']
+        with self.assertRaisesRegex(ValueError, 'structural'):
+            self.load()
+
+    def test_duplicate_json_keys_and_missing_read_input(self):
+        self.path.write_text('{"version":1,"version":2}')
+        with self.assertRaisesRegex(ValueError, 'Duplicate JSON'):
+            contract(self.plan)
+        self.data['tasks']['1.1']['read'] = ['missing.txt']
+        with self.assertRaisesRegex(ValueError, 'Missing required'):
+            self.load()
