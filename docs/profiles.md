@@ -32,3 +32,10 @@ identity, served context when reported, and prior profile qualification. The
 16 MiB free-space check is only a minimal metadata/log reserve, not a prediction
 of your project's build or model memory needs. Set hardware/service limits after
 measuring your own machine; laptop benchmark limits are not universal defaults.
+
+Autonomous requests pass through a single-attempt Unix-socket relay. It checks the
+actual text chat request, model identity, output reserve, and context budget before
+generation. The endpoint must provide loaded-model input counting, or chat-template
+rendering plus tokenization; unavailable counting blocks execution. Sloth makes no
+unverified character/token estimate. The relay permits one generation per attempt
+and records available usage and finish reason, without inventing missing metrics.
