@@ -38,7 +38,7 @@ These tasks target the standalone Sloth project. Kensei is a read-only reference
 
 ## 6. Qualification and reporting
 
-- [ ] 6.1 Implement `qualify` using a disposable two-stage edit/feedback/repair exercise and the real selected Aider endpoint, with an explicit qualification-only path that does not require prior qualification; verify the deterministic fixture covers repair, checkpoint, and completed-task resume, and document synthetic rejection and limited model-quality claims.
+- [x] 6.1 Implement `qualify` using a disposable two-stage edit/feedback/repair exercise and the real selected Aider endpoint, with an explicit qualification-only path that does not require prior qualification; verify the deterministic fixture covers repair, checkpoint, and completed-task resume, and document synthetic rejection and limited model-quality claims.
 - [ ] 6.2 Bind qualification to effective profile/model/context/tool identity and report verified outcomes, attempts, phase duration, and available usage; test profile/tool changes invalidating qualification, missing metrics remaining unavailable, and fast incorrect edits remaining failures, and document undetectable same-ID model replacements.
 
 ## 7. Integrated acceptance

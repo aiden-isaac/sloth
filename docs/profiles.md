@@ -41,3 +41,18 @@ generation. The endpoint must provide loaded-model input counting, or chat-templ
 rendering plus tokenization; unavailable counting blocks execution. Sloth makes no
 unverified character/token estimate. The relay permits one generation per attempt
 and records available usage and finish reason, without inventing missing metrics.
+
+## Qualify before unattended execution
+
+Run `sloth qualify NAME` (or press `k` with a profile selected). Sloth creates a
+fixed synthetic OpenSpec/Git fixture in its state home and runs real Aider against
+the selected endpoint without requiring an earlier qualification. The first edit
+must produce `first`; the protected checker deliberately rejects that stage and
+requests `done`. Sloth requires the successful repair, a checkpoint, and completed
+resume without another edit before recording a pass. Jumping straight to `done`
+does not exercise the required repair path and does not qualify the profile.
+
+The exercise's proposal and review record identify it as a built-in synthetic
+fixture, not a generated or supposedly smarter-reviewed user project. Its retained
+worktree, logs, and result make the claim inspectable. Passing this small exercise
+does not establish general model quality or OpenCode tool-calling compatibility.

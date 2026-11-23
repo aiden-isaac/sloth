@@ -54,6 +54,11 @@ def main(argv=None):
             result = verify(args.run)
             print(f'{result["phase"]}: review {result["base"]}...{result["branch"]}; logs {result["directory"]}')
             return 0
+        if args.command == 'qualify':
+            from .qualification import qualify
+            result = qualify(args.profile, config)
+            print(f'Profile qualified: {args.profile}; synthetic exercise: {result["run_directory"]}')
+            return 0
         if args.command is None:
             if not sys.stdin.isatty() or not sys.stdout.isatty():
                 raise ValueError('The dashboard needs a terminal; use sloth --help for headless commands')

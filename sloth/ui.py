@@ -14,7 +14,7 @@ from .state import RunBusy, git, load
 from .control import submit
 
 
-HELP = 'a run | o OpenCode | r resume | v verify | b pause | s stop | t duration | d diff | l log | n run | c change | m model | p project | q quit'
+HELP = 'a run | o OpenCode | k qualify | r resume | v verify | b pause | s stop | t duration | d diff | l log | n run | c change | m model | p project | q quit'
 
 
 def worker(project, config, arguments):
@@ -203,6 +203,11 @@ def dashboard(screen, project, config):
                     arguments += ['--duration', str(duration)]
                 launched.append(worker(project, config, arguments))
                 message = f'Worker started; launch log: {launched[-1][1]}'
+            elif key == 'k':
+                if not selected_profile:
+                    raise ValueError('Select a local model profile to qualify')
+                launched.append(worker(project, config, ['qualify', selected_profile]))
+                message = f'Qualification started; launch log: {launched[-1][1]}'
             elif key in ('b', 's') and directory:
                 submit(directory, 'pause' if key == 'b' else 'stop')
                 message = 'Control requested; waiting for the run writer.'

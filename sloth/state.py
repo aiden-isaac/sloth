@@ -27,9 +27,9 @@ def git(project, *args, tool='git', strip=True):
     return result.stdout.strip() if strip else result.stdout
 
 
-def save(directory, data):
-    directory = Path(directory)
-    data['updated_at'] = time.time()
+def atomic_json(path, data):
+    path = Path(path)
+    directory = path.parent
     temporary = None
     try:
         with tempfile.NamedTemporaryFile('w', dir=directory, prefix='.state-', delete=False) as stream:
@@ -37,7 +37,7 @@ def save(directory, data):
             json.dump(data, stream, sort_keys=True, indent=2)
             stream.flush()
             os.fsync(stream.fileno())
-        temporary.replace(directory / 'state.json')
+        temporary.replace(path)
         descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
         try:
             os.fsync(descriptor)
@@ -46,6 +46,11 @@ def save(directory, data):
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
+
+
+def save(directory, data):
+    data['updated_at'] = time.time()
+    atomic_json(Path(directory) / 'state.json', data)
 
 
 def load(directory):
