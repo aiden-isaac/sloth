@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from sloth.plan import contract, discover, openspec_json
+from sloth.plan import baseline, check_pinned, contract, discover, fingerprint, instructions, openspec_json
 from helpers import package
 
 
@@ -132,3 +132,40 @@ class ContractTest(unittest.TestCase):
         self.data['tasks']['1.1']['read'] = ['missing.txt']
         with self.assertRaisesRegex(ValueError, 'Missing required'):
             self.load()
+
+    def test_pinning_and_instructions(self):
+        root = self.plan['project']
+        (root / 'AGENTS.md').write_text('Root instructions')
+        (root / 'src').mkdir()
+        (root / 'src/AGENTS.md').write_text('Scoped instructions')
+        self.data['tasks']['1.1']['edit'] = ['src/new.py']
+        plan = self.load()
+        self.assertEqual(instructions(root, plan['tasks'][0])[-2:], [root / 'AGENTS.md', root / 'src/AGENTS.md'])
+        pinned = fingerprint(plan)
+        self.plan['tasks_path'].write_text('- [x] 1.1 Update answer\n')
+        check_pinned(plan, pinned)
+        (root / 'check.py').write_text('changed oracle')
+        with self.assertRaisesRegex(ValueError, 'check.py'):
+            check_pinned(plan, pinned)
+
+    def test_task_title_drift(self):
+        plan = self.load()
+        pinned = fingerprint(plan)
+        plan['tasks_path'].write_text('- [ ] 1.1 Different task\n')
+        with self.assertRaisesRegex(ValueError, 'tasks.md'):
+            check_pinned(plan, pinned)
+
+    def test_baseline_is_not_task_acceptance(self):
+        plan = self.load()
+        root = plan['project']
+        (root / 'check.py').write_text('raise SystemExit(0)\n')
+        plan['tasks'][0]['check'] = ['python3', '-c', 'raise SystemExit(1)']
+        seen = []
+        def execute(args):
+            seen.append(args)
+            return subprocess.run(args, cwd=root, check=False).returncode
+        baseline(plan, execute)
+        self.assertEqual(seen, [plan['contract']['baseline_check']])
+        (root / 'check.py').write_text('raise SystemExit(1)\n')
+        with self.assertRaisesRegex(ValueError, 'no editor attempt'):
+            baseline(plan, execute)

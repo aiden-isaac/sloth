@@ -11,7 +11,7 @@ These tasks target the standalone Sloth project. Kensei is a read-only reference
 
 - [x] 2.1 Implement OpenSpec root/schema discovery and required-artifact closure validation; add fixture tests for a missing root, missing transitive artifacts, valid optional skips, unsupported workflows/external roots, and CLI failures, verifying each refusal makes zero editing-model requests.
 - [x] 2.2 Validate versioned `runner.json`, planning-review attestation, numbered task correspondence, trusted verifier inputs, and argv fields; test malformed types, duplicate/missing IDs, protected-path overlaps across tasks, symlink/path escapes, supported file creation, and unsupported structural operations before any task file is created.
-- [ ] 2.3 Resolve applicable project instructions, pin planning/verifier inputs and initial checkbox state, and distinguish baseline health from expected-red acceptance; test plan drift, permitted harness checkbox updates, absent read files, a failing baseline, and a healthy baseline with unfinished acceptance behavior, and document a complete planner handoff example.
+- [x] 2.3 Resolve applicable project instructions, pin planning/verifier inputs and initial checkbox state, and distinguish baseline health from expected-red acceptance; test plan drift, permitted harness checkbox updates, absent read files, a failing baseline, and a healthy baseline with unfinished acceptance behavior, and document a complete planner handoff example.
 
 ## 3. Profiles, isolation, and request budgets
 

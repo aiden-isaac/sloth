@@ -1,5 +1,6 @@
 """Read-only OpenSpec readiness and reviewed execution contracts."""
 import json
+import hashlib
 from pathlib import Path
 import re
 import subprocess
@@ -186,4 +187,60 @@ def contract(plan):
         argv(task['check'], f'{key} check')
         tasks.append(dict(task, id=key, title=match[5].strip(), done=match[2].lower() == 'x'))
     return dict(plan, contract=data, contract_path=path, tasks=tasks)
+
+
+def instructions(root, task):
+    candidates = list(reversed([root, *root.parents]))
+    for name in task['edit'] + task['read']:
+        relative = Path(name)
+        candidates.extend(root / parent for parent in reversed(relative.parents) if parent != Path('.'))
+    found = []
+    for directory in candidates:
+        path = directory / 'AGENTS.md'
+        if path.is_symlink():
+            raise ValueError(f'Symlink project instruction: {path}')
+        if path.is_file() and path not in found:
+            found.append(path)
+    return found
+
+
+def fingerprint(plan):
+    root = plan['project']
+    paths = {plan['contract_path']}
+    for files in plan['artifacts'].values():
+        paths.update(files)
+    paths.update(root / name for name in plan['contract']['verify_files'])
+    for relative in ('openspec/config.yaml', 'openspec/config.yml'):
+        if (root / relative).exists():
+            paths.add(root / relative)
+    metadata = plan['change_root'] / '.openspec.yaml'
+    if metadata.exists():
+        paths.add(metadata)
+    all_edit = {name for task in plan['tasks'] for name in task['edit']}
+    for task in plan['tasks']:
+        paths.update(instructions(root, task))
+        paths.update(root / name for name in task['read'] if name not in all_edit)
+    hashes = {}
+    for path in sorted(paths):
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f'Changed or missing pinned input: {path}')
+        content = path.read_bytes()
+        if path == plan['tasks_path']:
+            content = TASK.sub(lambda match: match[1] + ' ' + match[3], content.decode()).encode()
+        key = str(path.relative_to(root)) if path.is_relative_to(root) else str(path)
+        hashes[key] = hashlib.sha256(content).hexdigest()
+    return hashes
+
+
+def check_pinned(plan, expected):
+    current = fingerprint(plan)
+    changed = sorted(key for key in set(current) | set(expected) if current.get(key) != expected.get(key))
+    if changed:
+        raise ValueError('Reviewed inputs changed; start a new reviewed run: ' + ', '.join(changed))
+
+
+def baseline(plan, execute):
+    # Acceptance checks can start red; only the separately reviewed baseline gates editing.
+    if execute(plan['contract']['baseline_check']) != 0:
+        raise ValueError('Repository baseline failed; no editor attempt was started')
 
