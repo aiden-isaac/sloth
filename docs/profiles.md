@@ -56,3 +56,15 @@ The exercise's proposal and review record identify it as a built-in synthetic
 fixture, not a generated or supposedly smarter-reviewed user project. Its retained
 worktree, logs, and result make the claim inspectable. Passing this small exercise
 does not establish general model quality or OpenCode tool-calling compatibility.
+
+Qualification is bound to the effective endpoint/model/budgets/reasoning settings,
+served context and available engine/model-path identity, and installed Aider,
+OpenSpec, Git, and bubblewrap executable paths and versions. Changes invalidate the
+record. Replacing weights under the same path, model ID, context, and engine build
+can remain undetectable; explicitly requalify after such a replacement.
+
+Qualification records and run summaries report verified task outcomes, attempts,
+editor/check/request durations, response counts, and whatever token usage was
+actually returned. Missing usage or prefill/decode breakdowns are JSON `null`, not
+zero or guessed throughput. Raw supplied backend timings are retained separately.
+A fast edit failing an independent check remains a failure.

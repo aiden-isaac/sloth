@@ -8,6 +8,7 @@ from .plan import contract, discover
 from .profiles import preflight, profile, qualification_path, state_home
 from .runner import drive
 from .state import atomic_json, create, git
+from .report import metrics
 
 
 def fixture(project, config):
@@ -86,7 +87,7 @@ def qualify(name, config):
         replay = drive(directory)
         if replay['phase'] != 'ready' or replay['attempts'] != attempts:
             raise ValueError('Completed-task resume did not preserve the verified checkpoint')
-        result.update(passed=True, attempts=attempts, completed_task_resume=True)
+        result.update(passed=True, attempts=attempts, completed_task_resume=True, metrics=metrics(replay))
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         result['error'] = str(exc)
         raise

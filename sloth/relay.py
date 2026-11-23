@@ -121,7 +121,7 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
                 raise ValueError('Backend returned an invalid chat completion')
             record.update(outcome='completed', usage=result.get('usage'),
-                          finish_reason=choices[0].get('finish_reason'))
+                          finish_reason=choices[0].get('finish_reason'), timings=result.get('timings'))
             self.reply(200, result)
         except (ValueError, OSError) as exc:
             record['error'] = str(exc)

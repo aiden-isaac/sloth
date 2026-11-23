@@ -9,6 +9,7 @@ import time
 
 from .isolation import sandbox
 from .plan import instructions
+from .state import atomic_json
 
 
 def prepare_aider(config, cache):
@@ -124,4 +125,5 @@ def execute(args, log, timeout, control=None):
                     process.wait(timeout=3)
             result['exit'] = process.returncode
         result['seconds'] = round(time.monotonic() - start, 3)
+        atomic_json(Path(log).with_suffix('.result.json'), result)
     return result

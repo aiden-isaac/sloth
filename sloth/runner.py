@@ -16,6 +16,7 @@ from .relay import Relay
 from .state import create, git, load, lock, save
 from .config import load_config
 from .control import poll as poll_control
+from .report import metrics
 
 
 def work_plan(state):
@@ -171,6 +172,7 @@ def summary(state):
                                             'completed', 'initial_done', 'attempts', 'phase', 'error')}
     result['ready'] = state['phase'] == 'ready'
     result['last_check'] = state.get('last_check')
+    result['metrics'] = metrics(state)
     (Path(state['directory']) / 'summary.json').write_text(json.dumps(result, indent=2))
     return result
 
