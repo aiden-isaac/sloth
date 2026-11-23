@@ -22,7 +22,7 @@ These tasks target the standalone Sloth project. Kensei is a read-only reference
 
 ## 4. Verified execution and recovery
 
-- [ ] 4.1 Create run-specific worktrees/branches, restrictive state/log locations, and a single-writer lock; test two independent projects, preserved original-checkout edits, branch collisions, and rejected concurrent writers, and document run identity and storage locations.
+- [x] 4.1 Create run-specific worktrees/branches, restrictive state/log locations, and a single-writer lock; test two independent projects, preserved original-checkout edits, branch collisions, and rejected concurrent writers, and document run identity and storage locations.
 - [ ] 4.2 Implement baseline execution, independent task checks, allowed-diff validation, and atomic code/checklist checkpoint commits with provenance; use real Aider against a deterministic fixture endpoint to reject a wrong patch, accept a repair, and confirm only approved files are committed with repository hooks disabled for harness commits.
 - [ ] 4.3 Persist attempt starts and phase transitions atomically, enforce repair/reconnect budgets, and pause on repeated unchanged failures; test interrupted attempts, preflight outages, ambiguous in-flight failure, explicit truncation versus unknown failure, three-attempt exhaustion, and early no-progress stopping across process restarts.
 - [ ] 4.4 Reconcile interrupted checks and commits against the pinned run history; inject interruptions before commit and after commit/before state update, verifying recovery without duplicate inference or commits, and verify unexpected HEAD/index/files and manual checkbox edits pause without data loss.
