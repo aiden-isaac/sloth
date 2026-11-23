@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from sloth.config import load_config
-from sloth.runner import checkpoint, reconcile, work_plan
+from sloth.runner import checkpoint, reconcile, verify, work_plan
 from sloth.state import create, git, load, save
 from test_profiles import VALUE
 from test_state import repository
@@ -77,3 +77,18 @@ class RecoveryTest(unittest.TestCase):
             'commit', '-qm', 'Unknown user commit')
         with self.assertRaisesRegex(ValueError, 'Unexpected HEAD'):
             reconcile(plan, self.state)
+
+    def test_failed_integration_can_recheck_without_model_or_extra_commit(self):
+        checkpoint(self.plan, self.task, self.state, 1)
+        before = git(self.state['work'], 'rev-parse', 'HEAD')
+        with patch('sloth.runner.check', return_value=1):
+            with self.assertRaisesRegex(ValueError, 'integration failed'):
+                verify(self.directory)
+        import json
+        self.assertFalse(json.loads((self.directory / 'summary.json').read_text())['ready'])
+        with patch('sloth.runner.editor_args', side_effect=AssertionError('no editor expected')):
+            final = verify(self.directory)
+        self.assertEqual(final['phase'], 'ready')
+        self.assertEqual(before, git(self.state['work'], 'rev-parse', 'HEAD'))
+        self.assertEqual(final['integration_attempts'], 2)
+        self.assertTrue(json.loads((self.directory / 'summary.json').read_text())['ready'])

@@ -30,3 +30,10 @@ Interrupted checks and known precommit staging are reverified without another mo
 call. Unknown commits, index entries, plan changes, and unexplained checklist edits
 pause for inspection; Sloth does not reset or silently adopt them. `resume` also
 rechecks the current profile, installed tools, server identity, and qualification.
+
+After task checkpoints, a separate final integration check determines readiness.
+A failure keeps the branch intact and is reported in `summary.json`; it never
+turns into a successful run merely because every checkbox is checked. For a
+transient failure, `sloth verify RUN` reruns integration without an inference
+request or extra task commit. Each integration check retains its own numbered log.
+Review `git diff BASE...BRANCH` using the comparison base and branch in the summary.

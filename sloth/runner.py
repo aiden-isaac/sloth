@@ -163,6 +163,27 @@ def failure_kind(result, evidence, checked, feedback):
     return 'unknown_editor_failure'
 
 
+def summary(state):
+    result = {name: state[name] for name in ('project', 'change', 'branch', 'base', 'head', 'work',
+                                            'completed', 'initial_done', 'attempts', 'phase', 'error')}
+    result['ready'] = state['phase'] == 'ready'
+    result['last_check'] = state.get('last_check')
+    (Path(state['directory']) / 'summary.json').write_text(json.dumps(result, indent=2))
+    return result
+
+
+def integration(plan, state):
+    state['task'] = None
+    number = state.get('integration_attempts', 0) + 1
+    state['integration_attempts'] = number
+    if check(plan, plan['contract']['final_check'], state,
+             Path(state['directory']) / f'integration.{number}.log', 'integration'):
+        raise ValueError('Final integration failed; checkpoints are retained')
+    state.update(phase='ready', error=None)
+    save(state['directory'], state)
+    summary(state)
+
+
 def drive(directory):
     directory = Path(directory).resolve()
     with lock(directory):
@@ -235,14 +256,11 @@ def drive(directory):
                         raise ValueError(f'Attempt paused: {kind}; inspect evidence before an explicit resume')
                 else:
                     raise ValueError(f'Task {task["id"]} exhausted three attempts; inspect {logs}')
-            state['task'] = None
-            if check(plan, plan['contract']['final_check'], state, directory / 'integration.log', 'integration'):
-                raise ValueError('Final integration failed; checkpoints are retained')
-            state.update(phase='ready', error=None)
-            save(directory, state)
+            integration(plan, state)
         except (ValueError, OSError, subprocess.SubprocessError, KeyboardInterrupt) as exc:
             state.update(resume_phase=state['phase'], phase='paused', error=str(exc) or 'Interrupted by user')
             save(directory, state)
+            summary(state)
             raise
         return state
 
@@ -267,3 +285,21 @@ def resume(directory, config=None):
     if facts != state['identity']:
         raise ValueError('Installed tools or served model/context changed; use a newly qualified run')
     return drive(directory)
+
+
+def verify(directory):
+    with lock(directory):
+        state = load(directory)
+        try:
+            plan = work_plan(state)
+            reconcile(plan, state)
+            expected = {task['id'] for task in plan['tasks']}
+            if set(state['initial_done'] + state['completed']) != expected:
+                raise ValueError('Unfinished tasks require task verification before final integration')
+            integration(plan, state)
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            state.update(resume_phase=state['phase'], phase='paused', error=str(exc))
+            save(directory, state)
+            summary(state)
+            raise
+        return state
