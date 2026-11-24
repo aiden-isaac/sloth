@@ -41,7 +41,12 @@ def detect(lane, cfg):
 def generate(fleet, lane, cfg, provider, a):
     repo = fleet.repo(a['project'])
     brief = (repo / 'BRIEF.md').read_text()
-    if a['id'] == 'plan':
+    if a['id'] == 'explore':
+        prompt = ('Explore this project brief before proposing implementation. Describe goals, '
+                  'constraints, options, tradeoffs, assumptions and a recommended direction. '
+                  'Return JSON with a Markdown string named exploration, or a single question '
+                  'field if clarification is essential. Project brief:\n' + brief)
+    elif a['id'] == 'plan':
         with tempfile.TemporaryDirectory() as tmp:
             run(['openspec', 'new', 'change', 'initial-project'], tmp)
             templates = {}
@@ -50,7 +55,8 @@ def generate(fleet, lane, cfg, provider, a):
                                         'initial-project', '--json'], tmp))
                 templates[kind] = guide['template']
         prompt = (PLAN + ' If a material decision needs the owner, return {"question":"..."} instead.'
-                  + '\nOpenSpec templates:\n' + json.dumps(templates) + '\nProject brief:\n' + brief)
+                  + '\nOpenSpec templates:\n' + json.dumps(templates) + '\nProject brief:\n' + brief
+                  + '\nReviewed exploration:\n' + (repo / 'EXPLORATION.md').read_text())
     else:
         files = {}
         for name in a['task']['read'] + a['task']['edit']:
@@ -84,12 +90,13 @@ def generate(fleet, lane, cfg, provider, a):
                 'name': 'edited_files', 'schema': schema}}
         result = endpoint(cfg, '/chat/completions', body)
         answer = result['choices'][0]['message']['content']
+    fields = {'explore': {'exploration', 'question'}, 'plan': {'tasks', 'question'}}
     decoder = json.JSONDecoder()
     for i, ch in enumerate(answer):
         if ch == '{':
             try:
                 result, _ = decoder.raw_decode(answer[i:])
-                if isinstance(result, dict) and (set(result) & ({'tasks', 'question'} if a['id'] == 'plan' else {'files'})):
+                if isinstance(result, dict) and fields.get(a['id'], {'files'}).intersection(result):
                     return result
             except ValueError:
                 pass
@@ -205,6 +212,20 @@ def serve():
                                     + '<label>Answer <textarea name="answer" required></textarea></label>'
                                     + '<button>Resume planning</button></form>')
                         continue
+                    pending = fleet.review(repo)
+                    if pending:
+                        stage, revision, docs = pending
+                        rows.append('<h4>Review ' + stage + '</h4>')
+                        for name, content in docs.items():
+                            rows.append('<details open><summary>' + html.escape(name) + '</summary><pre>'
+                                        + html.escape(content) + '</pre></details>')
+                        label = ('Generate proposal' if stage == 'exploration'
+                                 else 'Approve proposal and start queue')
+                        rows.append(form + f'<input type="hidden" name="project" value="{repo.name}">'
+                                    + f'<input type="hidden" name="review" value="{stage}">'
+                                    + f'<input type="hidden" name="revision" value="{revision}">'
+                                    + '<button>' + label + '</button></form>')
+                        continue
                     tasks = fleet.tasks(repo)
                     if not tasks:
                         rows.append('<p>Completed</p>')
@@ -216,7 +237,7 @@ def serve():
                                     + options(['automatic', *LANES[t['floor']-1:]]) + '</select> <button>Assign</button></form>')
             page = ('<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width">'
                     '<title>Sloth fleet</title><style>body{max-width:52rem;margin:2rem auto;padding:1rem;'
-                    'font:1rem system-ui}input,textarea,select,button{font:inherit}textarea{display:block;width:95%}</style>'
+                    'font:1rem system-ui}pre{white-space:pre-wrap;overflow-wrap:anywhere}input,textarea,select,button{font:inherit}textarea{display:block;width:95%}</style>'
                     '<h1>Sloth fleet</h1>' + ''.join(rows) + '<h2>New project</h2>' + form
                     + '<label>Project slug <input name="project" required></label><label>Brief'
                     '<textarea name="brief" required></textarea></label><button>Queue project</button></form>')
@@ -239,6 +260,8 @@ def serve():
                 with fleet.lock:
                     if 'mode' in p:
                         fleet.control(p['worker'], p['mode'])
+                    elif 'review' in p:
+                        fleet.approve(fleet.repo(p['project']), p['review'], p['revision'])
                     elif 'answer' in p:
                         repo = fleet.repo(p['project'])
                         q = repo / 'QUESTION.md'

@@ -12,7 +12,14 @@ class FleetTests(unittest.TestCase):
             f.create('demo', 'demo')
             repo = f.repo('demo')
             f.online.update(dict.fromkeys(fleet.LANES, True))
+            exploration = f.claim('subscription')
+            self.assertEqual(exploration['id'], 'explore')
+            f.finish('subscription', exploration, {'exploration': 'Options and tradeoffs'})
+            del f.active['subscription']
+            self.assertIsNone(f.claim('subscription'))
+            f.approve(repo, *f.review(repo)[:2])
             planner = f.claim('subscription')
+            self.assertEqual(planner['id'], 'plan')
             tasks = [dict(title='Make ' + s, floor=level, deps=deps, read=[], edit=[s],
                           check=['true']) for s, level, deps in
                      [('a', 1, []), ('b', 2, []), ('c', 3, []), ('d', 3, ['1.1'])]]
@@ -23,6 +30,13 @@ class FleetTests(unittest.TestCase):
             with patch.object(fleet, 'run', command), patch.dict('os.environ', SLOTH_CHECK_IMAGE='test'):
                 f.finish('subscription', planner, dict(tasks=tasks, spec='spec', proposal='p', design='d'))
                 del f.active['subscription']
+                self.assertTrue(all(f.claim(lane) is None for lane in fleet.LANES))
+                stage, revision, _ = f.review(repo)
+                (repo / fleet.CHANGE / 'design.md').write_text('Updated design')
+                with self.assertRaisesRegex(ValueError, 'Review has changed'):
+                    f.approve(repo, stage, revision)
+                f.approve(repo, *f.review(repo)[:2])
+                self.assertIsNone(fleet.Fleet(tmp).review(repo))
                 with self.assertRaisesRegex(ValueError, 'capability floor'):
                     f.assign('demo', '1.3', 'laptop')
                 f.assign('demo', '1.2', 'jarlaxle')

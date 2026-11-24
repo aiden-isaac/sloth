@@ -1,4 +1,5 @@
 """Single-writer coordinator for dedicated, service-owned project repositories."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -50,7 +51,7 @@ def validate_tasks(tasks):
             raise ValueError('Invalid dependency, edit scope or acceptance check')
         for s in t['edit'] + t['read']:
             p = Path(s)
-            if p.is_absolute() or str(p) != s or s == '.' or any(x.startswith('.') for x in p.parts) or p.parts[0] in ('openspec', 'BRIEF.md', 'QUESTION.md'):
+            if p.is_absolute() or str(p) != s or s == '.' or any(x.startswith('.') for x in p.parts) or p.parts[0] in ('openspec', 'BRIEF.md', 'QUESTION.md', 'EXPLORATION.md'):
                 raise ValueError('Invalid project path ' + s)
         seen.add(f'1.{i}')
 
@@ -87,10 +88,38 @@ class Fleet:
         run(['git', 'add', '-A'], repo)
         run(['git', 'commit', '-m', message], repo)
 
+    def review(self, repo):
+        target = repo / CHANGE
+        if (target / 'fleet.json').exists():
+            stage = 'proposal'
+            paths = ['proposal.md', 'design.md', 'specs/project/spec.md', 'tasks.md', 'fleet.json']
+            docs = {name: (target / name).read_text() for name in paths}
+            # Completing an approved task only changes its checkbox.
+            docs['tasks.md'] = re.sub(r'(?m)^- \[x\] ', '- [ ] ', docs['tasks.md'])
+        elif (repo / 'EXPLORATION.md').exists():
+            stage = 'exploration'
+            docs = {'EXPLORATION.md': (repo / 'EXPLORATION.md').read_text()}
+        else:
+            return
+        revision = hashlib.sha256(json.dumps(docs).encode()).hexdigest()
+        receipt = repo / ('.approved-' + stage)
+        if not receipt.exists() or receipt.read_text() != revision:
+            return stage, revision, docs
+
+    def approve(self, repo, stage, revision):
+        pending = self.review(repo)
+        if not pending or pending[:2] != (stage, revision):
+            raise ValueError('Review has changed. Reload to see the current revision.')
+        (repo / ('.approved-' + stage)).write_text(revision)
+        self.commit(repo, 'Approve ' + stage + ' ' + revision[:12])
+
     def tasks(self, repo):
         manifest = repo / CHANGE / 'fleet.json'
+        if self.review(repo):
+            return {}
         if not manifest.exists():
-            return {'plan': dict(title='Explore and propose', floor=3, deps=[], edit=[], read=[])}
+            key = 'plan' if (repo / 'EXPLORATION.md').exists() else 'explore'
+            return {key: dict(title='Draft proposal' if key == 'plan' else 'Explore project', floor=3, deps=[], edit=[], read=[])}
         tasks = json.loads(manifest.read_text())
         done = (repo / CHANGE / 'tasks.md').read_text().splitlines()
         return {f'1.{i}': t for i, t in enumerate(tasks, 1)
@@ -148,8 +177,18 @@ class Fleet:
             a = dict(project=repo.name, id=key, task=t, token=uuid.uuid4().hex,
                      base=run(['git', 'rev-parse', 'HEAD'], repo),
                      feedback=self.feedback.get((repo.name, key)))
+            receipt = repo / ('.approved-exploration' if key == 'plan' else '.approved-proposal')
+            if receipt.exists():
+                a['review_receipt'] = receipt.name
+                a['revision'] = receipt.read_text()
             self.active[lane] = a
             return a
+
+    def check_attempt(self, repo, lane, attempt):
+        if self.active.get(lane) != attempt or self.review(repo):
+            raise ValueError('Attempt superseded')
+        if 'revision' in attempt and (repo / attempt['review_receipt']).read_text() != attempt['revision']:
+            raise ValueError('Attempt superseded by a revised plan')
 
     def finish(self, lane, a, result):
         repo = self.repo(a['project'])
@@ -157,15 +196,24 @@ class Fleet:
         wt.parent.mkdir(exist_ok=True)
         run(['git', 'worktree', 'add', '--detach', str(wt), a['base']], repo)
         target = wt / CHANGE
-        if a['id'] == 'plan' and 'question' in result:
+        if a['id'] in ('explore', 'plan') and 'question' in result:
             question = result['question']
             if not isinstance(question, str) or not question.strip():
                 raise ValueError('Empty planning question')
             with self.lock:
-                if self.active.get(lane) != a:
-                    raise ValueError('Attempt superseded')
+                self.check_attempt(repo, lane, a)
                 (repo / 'QUESTION.md').write_text(question)
                 self.commit(repo, 'Pause planning for clarification')
+            run(['git', 'worktree', 'remove', str(wt)], repo)
+            return
+        if a['id'] == 'explore':
+            exploration = result['exploration']
+            if not isinstance(exploration, str) or not exploration.strip():
+                raise ValueError('Empty exploration')
+            with self.lock:
+                self.check_attempt(repo, lane, a)
+                (repo / 'EXPLORATION.md').write_text(exploration)
+                self.commit(repo, 'Record exploration for review')
             run(['git', 'worktree', 'remove', str(wt)], repo)
             return
         if a['id'] == 'plan':
@@ -192,8 +240,7 @@ class Fleet:
             self.commit(wt, 'Implement ' + a['id'])
         while True:
             with self.lock:
-                if self.active.get(lane) != a:
-                    raise ValueError('Attempt superseded')
+                self.check_attempt(repo, lane, a)
                 head = run(['git', 'rev-parse', 'main'], repo)
             run(['git', 'rebase', head], wt)
             if a['id'] != 'plan':
@@ -202,8 +249,7 @@ class Fleet:
                      '-v', str(wt) + ':/project:ro', '-w', '/project',
                      os.environ['SLOTH_CHECK_IMAGE'], *a['task']['check']], wt, timeout=120)
             with self.lock:
-                if self.active.get(lane) != a:
-                    raise ValueError('Attempt superseded')
+                self.check_attempt(repo, lane, a)
                 if run(['git', 'rev-parse', 'main'], repo) != head:
                     continue
                 if a['id'] != 'plan':
