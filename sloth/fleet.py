@@ -5,8 +5,11 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 import threading
 import uuid
+
+from .plan import SAFE_CHANGE, task_path
 
 
 def run(args, cwd, *, data=None, timeout=90, preserve=False):
@@ -83,6 +86,46 @@ class Fleet:
         run(['git', 'config', 'user.email', 'sloth@localhost'], repo)
         (repo / 'BRIEF.md').write_text(brief)
         self.commit(repo, 'Record project brief')
+
+    def import_choices(self):
+        sources = self.home.parent / 'imports'
+        choices = {}
+        for source in sources.glob('*'):
+            if (not re.fullmatch('[a-z][a-z0-9-]{0,62}', source.name)
+                    or self.repo(source.name).exists() or not (source / '.git').is_dir()):
+                continue
+            for tasks in source.glob('openspec/changes/*/tasks.md'):
+                change = tasks.parent.name
+                if SAFE_CHANGE.fullmatch(change) and tasks.resolve() == tasks:
+                    choices[f'{source.name}/{change}'] = source
+        return choices
+
+    def import_project(self, choice):
+        source = self.import_choices().get(choice)
+        if not source:
+            raise ValueError('Choose an available repository and OpenSpec change')
+        repo = self.repo(source.name)
+        change = choice.split('/')[1]
+        if run(['git', 'status', '--porcelain'], source):
+            raise ValueError('Commit source changes before importing')
+        with tempfile.TemporaryDirectory(dir=self.home.parent) as directory:
+            clone = Path(directory) / 'checkout'
+            run(['git', 'clone', '--no-local', '--', str(source), str(clone)], self.home.parent)
+            base = run(['git', 'rev-parse', 'HEAD'], clone)
+            task_path(clone, f'openspec/changes/{change}/tasks.md', exists=True)
+            reserved = [CHANGE, 'BRIEF.md', 'EXPLORATION.md', 'QUESTION.md', '.fleet-import.json',
+                        '.fleet-import.tmp', '.fleet-assignments.tmp', '.fleet-assignments.json', '.approved-proposal', '.approved-exploration']
+            if any(os.path.lexists(clone / name) for name in reserved):
+                raise ValueError('Source already uses a reserved fleet path')
+            run(['git', 'switch', '--no-track', '-c', 'sloth/' + repo.name], clone)
+            run(['git', 'config', 'user.name', 'Sloth'], clone)
+            run(['git', 'config', 'user.email', 'sloth@localhost'], clone)
+            write(clone / '.fleet-import.json', dict(change=change, base=base))
+            (clone / 'BRIEF.md').write_text(f'Continue the existing OpenSpec change {change}. '
+                'Inspect the source, tests, specifications and task checklist. Identify completed '
+                'work and propose only the remaining work for owner review.\n')
+            self.commit(clone, 'Import existing project for review')
+            clone.rename(repo)
 
     def commit(self, repo, message):
         run(['git', 'add', '-A'], repo)
@@ -233,7 +276,7 @@ class Fleet:
             if not files or not set(files) <= set(a['task']['edit']):
                 raise ValueError('Result outside assigned edit scope')
             for name, content in files.items():
-                path = wt / name
+                path = task_path(wt, name)
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(content)
         if a['id'] != 'plan':
@@ -241,7 +284,7 @@ class Fleet:
         while True:
             with self.lock:
                 self.check_attempt(repo, lane, a)
-                head = run(['git', 'rev-parse', 'main'], repo)
+                head = run(['git', 'rev-parse', 'HEAD'], repo)
             run(['git', 'rebase', head], wt)
             if a['id'] != 'plan':
                 run(['podman', 'run', '--rm', '--network=none', '--cap-drop=all',
@@ -250,7 +293,7 @@ class Fleet:
                      os.environ['SLOTH_CHECK_IMAGE'], *a['task']['check']], wt, timeout=120)
             with self.lock:
                 self.check_attempt(repo, lane, a)
-                if run(['git', 'rev-parse', 'main'], repo) != head:
+                if run(['git', 'rev-parse', 'HEAD'], repo) != head:
                     continue
                 if a['id'] != 'plan':
                     checklist = target / 'tasks.md'

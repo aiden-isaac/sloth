@@ -69,6 +69,12 @@ def generate(fleet, lane, cfg, provider, a):
                   'Inside files use the exact assigned edit paths as keys and complete file contents as strings.\n'
                   + json.dumps(dict(brief=brief, task=a['task'], files=files,
                                     spec=(repo / 'openspec/changes/initial-project/specs/project/spec.md').read_text())))
+    imported = repo / '.fleet-import.json'
+    inspect_repo = imported.exists() and a['id'] in ('explore', 'plan')
+    if inspect_repo:
+        change = json.loads(imported.read_text())['change']
+        prompt += (f'\nInspect this read-only Git checkout and openspec/changes/{change}/. '
+                   'Account for existing implementation, tests and completed work. Cite file paths.')
     if a.get('feedback'):
         prompt += '\nPrevious attempt failed verification:\n' + a['feedback']
     if lane == 'subscription':
@@ -76,7 +82,7 @@ def generate(fleet, lane, cfg, provider, a):
             out = Path(tmp) / 'answer'
             run(['codex', 'exec', '--model', 'gpt-6.2-sol', '-c', 'model_reasoning_effort="high"',
                  '--ephemeral', '--skip-git-repo-check', '-s', 'read-only', '-o', str(out), '-'],
-                tmp, data=prompt, timeout=900)
+                repo if inspect_repo else tmp, data=prompt, timeout=900)
             answer = out.read_text()
     else:
         body = dict(model=provider, messages=[dict(role='user', content=prompt + '\n/no_think')],
@@ -235,6 +241,11 @@ def serve():
                                     + f'<input type="hidden" name="project" value="{repo.name}">'
                                     + f'<input type="hidden" name="task" value="{key}"><select name="lane">'
                                     + options(['automatic', *LANES[t['floor']-1:]]) + '</select> <button>Assign</button></form>')
+                choices = fleet.import_choices()
+                if choices:
+                    rows.append('<h2>Import existing project</h2>' + form
+                                + '<label>Repository / OpenSpec change <select name="import">'
+                                + options(choices) + '</select></label> <button>Import for review</button></form>')
             page = ('<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width">'
                     '<title>Sloth fleet</title><style>body{max-width:52rem;margin:2rem auto;padding:1rem;'
                     'font:1rem system-ui}pre{white-space:pre-wrap;overflow-wrap:anywhere}input,textarea,select,button{font:inherit}textarea{display:block;width:95%}</style>'
@@ -260,6 +271,8 @@ def serve():
                 with fleet.lock:
                     if 'mode' in p:
                         fleet.control(p['worker'], p['mode'])
+                    elif 'import' in p:
+                        fleet.import_project(p['import'])
                     elif 'review' in p:
                         fleet.approve(fleet.repo(p['project']), p['review'], p['revision'])
                     elif 'answer' in p:

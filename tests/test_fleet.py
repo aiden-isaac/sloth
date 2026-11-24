@@ -61,3 +61,24 @@ class FleetTests(unittest.TestCase):
                 self.assertEqual(next_task['id'], '1.4')
                 self.assertEqual(real(['git', 'show', next_task['base'] + ':a'], repo), 'fresh')
                 self.assertEqual(fleet.Fleet(tmp).controls['laptop'], 'offline')
+
+    def test_import_preserves_source_history_on_separate_branch(self):
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / 'imports/demo'
+            change = source / 'openspec/changes/active'
+            change.mkdir(parents=True)
+            (change / 'tasks.md').write_text('- [ ] 1.1 Remaining')
+            fleet.run(['git', 'init', '-b', 'main'], source)
+            fleet.run(['git', 'add', '.'], source)
+            fleet.run(['git', '-c', 'user.name=Test', '-c', 'user.email=test@localhost',
+                      'commit', '-m', 'Existing work'], source)
+            f = fleet.Fleet(root / 'projects')
+            f.import_project('demo/active')
+            repo = f.repo('demo')
+            self.assertEqual(fleet.run(['git', 'branch', '--show-current'], repo), 'sloth/demo')
+            self.assertEqual(fleet.run(['git', 'rev-parse', 'HEAD^'], repo),
+                             fleet.run(['git', 'rev-parse', 'HEAD'], source))
+            self.assertIn('explore', f.tasks(repo))
+            self.assertFalse(f.import_choices())
