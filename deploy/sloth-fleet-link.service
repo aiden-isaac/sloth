@@ -1,0 +1,11 @@
+[Unit]
+Description=Sloth laptop model link and private dashboard
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/ssh -NT -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=2 -L 127.0.0.1:8879:127.0.0.1:8879 -R 127.0.0.1:18879:127.0.0.1:11434 jarlaxle
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

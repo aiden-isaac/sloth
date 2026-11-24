@@ -1,0 +1,15 @@
+[Unit]
+Description=Sloth project coordinator
+After=network.target
+
+[Service]
+WorkingDirectory=%h/.local/share/sloth-fleet/app
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=SLOTH_FLEET_HOME=%h/.local/share/sloth-fleet
+Environment=SLOTH_CHECK_IMAGE=mcr.microsoft.com/playwright:v1.64.1-noble
+UMask=0077
+ExecStart=/usr/bin/python3 -m sloth.fleet_service
+Restart=on-failure
+
+[Install]
+WantedBy=default.target

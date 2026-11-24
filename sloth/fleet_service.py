@@ -1,0 +1,283 @@
+"""Loopback browser control and live model discovery for the hosted fleet."""
+import base64
+import fcntl
+import hmac
+import html
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import signal
+import sys
+import secrets
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.request
+from urllib.parse import parse_qs
+
+from .fleet import Fleet, LANES, PLAN, run
+
+
+def endpoint(cfg, route, body=None):
+    headers = {'Content-Type': 'application/json'}
+    if cfg.get('key_file'):
+        headers['Authorization'] = 'Bearer ' + Path(cfg['key_file']).expanduser().read_text().strip()
+    req = urllib.request.Request(cfg['url'] + route, headers=headers,
+                                 data=json.dumps(body).encode() if body is not None else None)
+    with urllib.request.urlopen(req, timeout=900 if body else 4) as r:
+        return json.loads(r.read(4 * 1024 * 1024))
+
+
+def detect(lane, cfg):
+    if lane == 'subscription':
+        for tool, args in [('codex', ['login', 'status']), ('kiro-cli', ['whoami'])]:
+            try:
+                run([tool, *args], '/', timeout=8)
+                return tool
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                continue
+    elif cfg['model'] in [m['id'] for m in endpoint(cfg, '/models')['data']]:
+        return cfg['model']
+
+
+def generate(fleet, lane, cfg, provider, a):
+    repo = fleet.repo(a['project'])
+    brief = (repo / 'BRIEF.md').read_text()
+    if a['id'] == 'plan':
+        with tempfile.TemporaryDirectory() as tmp:
+            run(['openspec', 'new', 'change', 'initial-project'], tmp)
+            templates = {}
+            for kind in ('proposal', 'design', 'specs', 'tasks'):
+                guide = json.loads(run(['openspec', 'instructions', kind, '--change',
+                                        'initial-project', '--json'], tmp))
+                templates[kind] = guide['template']
+        prompt = (PLAN + ' If a material decision needs the owner, return {"question":"..."} instead.'
+                  + '\nOpenSpec templates:\n' + json.dumps(templates) + '\nProject brief:\n' + brief)
+    else:
+        files = {}
+        for name in a['task']['read'] + a['task']['edit']:
+            try:
+                files[name] = run(['git', 'show', a['base'] + ':' + name], repo, preserve=True)
+            except ValueError:
+                if name in a['task']['read']:
+                    raise
+        prompt = ('Implement the assigned task. Return a JSON object with one field named files. '
+                  'Inside files use the exact assigned edit paths as keys and complete file contents as strings.\n'
+                  + json.dumps(dict(brief=brief, task=a['task'], files=files,
+                                    spec=(repo / 'openspec/changes/initial-project/specs/project/spec.md').read_text())))
+    if a.get('feedback'):
+        prompt += '\nPrevious attempt failed verification:\n' + a['feedback']
+    if lane == 'subscription':
+        with tempfile.TemporaryDirectory() as tmp:
+            if provider == 'codex':
+                out = Path(tmp) / 'answer'
+                run(['codex', 'exec', '--ephemeral', '--skip-git-repo-check', '-s', 'read-only',
+                     '-o', str(out), '-'], tmp, data=prompt, timeout=900)
+                answer = out.read_text()
+            else:
+                answer = run(['kiro-cli', 'chat', '--no-interactive', '--trust-tools=', prompt], tmp, timeout=900)
+    else:
+        body = dict(model=provider, messages=[dict(role='user', content=prompt + '\n/no_think')],
+                    stream=False, chat_template_kwargs={'enable_thinking': False})
+        if lane == 'laptop':
+            paths = {path: {'type': 'string'} for path in a['task']['edit']}
+            schema = {'type': 'object', 'required': ['files'], 'properties': {
+                'files': {'type': 'object', 'properties': paths, 'minProperties': 1,
+                          'additionalProperties': False}}, 'additionalProperties': False}
+            body['response_format'] = {'type': 'json_schema', 'json_schema': {
+                'name': 'edited_files', 'schema': schema}}
+        result = endpoint(cfg, '/chat/completions', body)
+        answer = result['choices'][0]['message']['content']
+    decoder = json.JSONDecoder()
+    for i, ch in enumerate(answer):
+        if ch == '{':
+            try:
+                result, _ = decoder.raw_decode(answer[i:])
+                if isinstance(result, dict) and (set(result) & ({'tasks', 'question'} if a['id'] == 'plan' else {'files'})):
+                    return result
+            except ValueError:
+                pass
+    raise ValueError('Model returned no usable JSON result')
+
+
+def leased_generation(fleet, lane, cfg, provider, attempt):
+    job = json.dumps([str(fleet.home), lane, cfg, provider, attempt])
+    with subprocess.Popen([sys.executable, '-m', 'sloth.fleet_service', 'generate'],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, start_new_session=True) as child:
+        deadline = time.monotonic() + 930
+        try:
+            while time.monotonic() < deadline:
+                with fleet.lock:
+                    if fleet.active.get(lane) != attempt:
+                        raise ValueError('Attempt superseded')
+                try:
+                    out, err = child.communicate(job, timeout=1)
+                    if child.returncode:
+                        raise ValueError(err.strip()[-500:])
+                    return json.loads(out)
+                except subprocess.TimeoutExpired:
+                    job = None
+            raise ValueError('Generation lease timed out')
+        finally:
+            if child.poll() is None:
+                os.killpg(child.pid, signal.SIGKILL)
+
+
+def monitor(fleet, cfg, lane):
+    retry = {}
+    def worker(provider, attempt):
+        try:
+            result = leased_generation(fleet, lane, cfg, provider, attempt)
+            with fleet.lock:
+                if fleet.active.get(lane) != attempt:
+                    return
+            fleet.finish(lane, attempt, result)
+        except Exception as exc:
+            with fleet.lock:
+                if fleet.active.get(lane) == attempt:
+                    fleet.errors[lane] = str(exc)[-500:]
+                    fleet.feedback[attempt['project'], attempt['id']] = fleet.errors[lane]
+                    retry[provider] = time.monotonic() + 120
+        finally:
+            with fleet.lock:
+                if fleet.active.get(lane) == attempt:
+                    fleet.active.pop(lane)
+    while True:
+        try:
+            provider = detect(lane, cfg)
+            with fleet.lock:
+                kiro_busy = lane in fleet.active and fleet.online.get(lane) == 'kiro-cli'
+            if provider == 'codex' and (kiro_busy or retry.get(provider, 0) > time.monotonic()):
+                try:
+                    run(['kiro-cli', 'whoami'], '/', timeout=8)
+                    provider = 'kiro-cli'
+                except (OSError, ValueError, subprocess.TimeoutExpired):
+                    pass
+            with fleet.lock:
+                if retry.get(provider, 0) > time.monotonic():
+                    provider = None
+                if fleet.online.get(lane) != provider:
+                    fleet.active.pop(lane, None)
+                    if provider:
+                        fleet.errors.pop(lane, None)
+                fleet.online[lane] = provider
+                if retry.get(provider, 0) <= time.monotonic():
+                    a = fleet.claim(lane)
+                    if a:
+                        fleet.errors.pop(lane, None)
+                        threading.Thread(target=worker, args=(provider, a), daemon=True).start()
+        except Exception as exc:
+            with fleet.lock:
+                fleet.online[lane] = None
+                fleet.active.pop(lane, None)
+                fleet.errors[lane] = str(exc)[:500]
+        time.sleep(10)
+
+
+def serve():
+    home = Path(os.environ['SLOTH_FLEET_HOME']).expanduser()
+    cfg = json.loads((home / 'config.json').read_text())
+    lock = (home / 'service.lock').open('a')
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    fleet = Fleet(home / 'projects')
+    csrf = secrets.token_urlsafe(32)
+    auth = 'Basic ' + base64.b64encode(('sloth:' + (home / 'password').read_text().strip()).encode()).decode()
+    def options(values):
+        return ''.join('<option>' + v + '</option>' for v in values)
+    class Handler(BaseHTTPRequestHandler):
+        def authorized(self):
+            if hmac.compare_digest(self.headers.get('Authorization', '').encode(), auth.encode()):
+                return True
+            self.send_response(401)
+            self.send_header('WWW-Authenticate', 'Basic realm="Sloth"')
+            self.end_headers()
+        def do_GET(self):
+            if not self.authorized():
+                return
+            form = '<form method="post"><input type="hidden" name="csrf" value="' + csrf + '">'
+            with fleet.lock:
+                rows = []
+                for lane in LANES:
+                    a = fleet.active.get(lane)
+                    status = [fleet.online.get(lane) or 'unavailable', fleet.controls.get(lane, 'enabled')]
+                    if a:
+                        status.append(a['project'] + '/' + a['id'])
+                    if fleet.errors.get(lane):
+                        status.append(fleet.errors[lane])
+                    rows.append('<p><b>' + lane + '</b> ' + html.escape(' · '.join(status)) + form
+                                + '<input type="hidden" name="worker" value="' + lane + '"><select name="mode">'
+                                + options(['enabled', 'drain', 'offline']) + '</select> <button>Set mode</button></form>')
+                for repo in fleet.projects():
+                    rows.append('<h3>' + repo.name + '</h3>')
+                    question = repo / 'QUESTION.md'
+                    if question.exists():
+                        rows.append('<p>' + html.escape(question.read_text()) + form
+                                    + f'<input type="hidden" name="project" value="{repo.name}">'
+                                    + '<label>Answer <textarea name="answer" required></textarea></label>'
+                                    + '<button>Resume planning</button></form>')
+                        continue
+                    tasks = fleet.tasks(repo)
+                    if not tasks:
+                        rows.append('<p>Completed</p>')
+                    for key, t in tasks.items():
+                        rows.append('<p>' + html.escape(f"{key} {t['title']} · floor {t['floor']} · "
+                                    + (fleet.assignments(repo).get(key) or 'automatic')) + form
+                                    + f'<input type="hidden" name="project" value="{repo.name}">'
+                                    + f'<input type="hidden" name="task" value="{key}"><select name="lane">'
+                                    + options(['automatic', *LANES[t['floor']-1:]]) + '</select> <button>Assign</button></form>')
+            page = ('<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width">'
+                    '<title>Sloth fleet</title><style>body{max-width:52rem;margin:2rem auto;padding:1rem;'
+                    'font:1rem system-ui}input,textarea,select,button{font:inherit}textarea{display:block;width:95%}</style>'
+                    '<h1>Sloth fleet</h1>' + ''.join(rows) + '<h2>New project</h2>' + form
+                    + '<label>Project slug <input name="project" required></label><label>Brief'
+                    '<textarea name="brief" required></textarea></label><button>Queue project</button></form>')
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html; charset=utf-8')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('X-Frame-Options', 'DENY')
+            self.end_headers()
+            self.wfile.write(page.encode())
+        def do_POST(self):
+            if not self.authorized():
+                return
+            try:
+                length = int(self.headers.get('Content-Length', 0))
+                if not 0 < length <= 65536:
+                    raise ValueError('Invalid form size')
+                p = {k: v[0] for k, v in parse_qs(self.rfile.read(length).decode()).items()}
+                if not hmac.compare_digest(p['csrf'], csrf):
+                    raise ValueError('Reload the dashboard')
+                with fleet.lock:
+                    if 'mode' in p:
+                        fleet.control(p['worker'], p['mode'])
+                    elif 'answer' in p:
+                        repo = fleet.repo(p['project'])
+                        q = repo / 'QUESTION.md'
+                        with (repo / 'BRIEF.md').open('a') as brief:
+                            brief.write('\n\n' + q.read_text() + '\n' + p['answer'])
+                        q.unlink()
+                        fleet.commit(repo, 'Record project clarification')
+                    elif 'task' in p:
+                        fleet.assign(p['project'], p['task'], '' if p['lane'] == 'automatic' else p['lane'])
+                    else:
+                        fleet.create(p['project'], p['brief'])
+            except (ValueError, KeyError, OSError) as exc:
+                return self.send_error(400, explain=str(exc))
+            self.send_response(303)
+            self.send_header('Location', '/')
+            self.end_headers()
+    server = ThreadingHTTPServer(('127.0.0.1', 8879), Handler)
+    for lane in LANES:
+        threading.Thread(target=monitor, args=(fleet, cfg.get(lane, {}), lane), daemon=True).start()
+    server.serve_forever()
+
+
+if __name__ == '__main__':
+    if sys.argv[1:] == ['generate']:
+        home, lane, cfg, provider, attempt = json.load(sys.stdin)
+        print(json.dumps(generate(Fleet(home), lane, cfg, provider, attempt)))
+    else:
+        serve()

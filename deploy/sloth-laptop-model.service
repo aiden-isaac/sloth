@@ -1,0 +1,10 @@
+[Unit]
+Description=Sloth laptop Qwen endpoint
+
+[Service]
+Environment=OLLAMA_HOST=127.0.0.1:11434
+ExecStart=/usr/bin/ollama serve
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
