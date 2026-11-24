@@ -270,6 +270,16 @@ def serve():
             self.send_header('Location', '/')
             self.end_headers()
     server = ThreadingHTTPServer(('127.0.0.1', 8879), Handler)
+    if 'dashboard_tunnel' in cfg:
+        tunnel = cfg['dashboard_tunnel']
+        peers = frozenset(tunnel['connector_ips'])
+
+        class ConnectorServer(ThreadingHTTPServer):
+            def verify_request(self, request, client_address):
+                return client_address[0] in peers
+
+        external = ConnectorServer((tunnel['listen_ip'], 8879), Handler)
+        threading.Thread(target=external.serve_forever, daemon=True).start()
     for lane in LANES:
         threading.Thread(target=monitor, args=(fleet, cfg.get(lane, {}), lane), daemon=True).start()
     server.serve_forever()

@@ -1,6 +1,6 @@
 # Hosted fleet
 
-Open http://127.0.0.1:8879 on the laptop. The SSH user service forwards this address to the coordinator on Jarlaxle and forwards the laptop Ollama API in the opposite direction. The dashboard username is `sloth`. Retrieve the password with `ssh jarlaxle 'cat ~/.local/share/sloth-fleet/password'`. For a Cloudflare Tunnel running on Jarlaxle, use `http://127.0.0.1:8879` as the origin. Keep HTTPS enabled at the public hostname.
+Open http://127.0.0.1:8879 on the laptop. The SSH user service forwards this address to the coordinator on Jarlaxle and forwards the laptop Ollama API in the opposite direction. The dashboard username is `sloth`. Retrieve the password with `ssh jarlaxle 'cat ~/.local/share/sloth-fleet/password'`. The Cloudflare connectors on Artemis and Athrogate use `http://100.76.10.127:8879` as their origin. The Tailscale listener accepts connections from their configured IPs. Keep HTTPS enabled at the public hostname.
 
 Enter a project slug and brief. The subscription planner uses the installed OpenSpec artifact templates, can ask clarification questions, and writes a dependency-ordered plan. Inspect the integrated Git history under `~/.local/share/sloth-fleet/projects/<slug>` on Jarlaxle. Each hosted project starts with a new repository. The existing terminal workflow handles previously reviewed changes.
 

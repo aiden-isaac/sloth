@@ -1,4 +1,8 @@
 {
+  "dashboard_tunnel": {
+    "listen_ip": "100.76.10.127",
+    "connector_ips": ["100.111.229.55", "100.72.169.63"]
+  },
   "jarlaxle": {
     "url": "http://100.76.10.127:8765/v1",
     "model": "Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
