@@ -32,12 +32,8 @@ def endpoint(cfg, route, body=None):
 
 def detect(lane, cfg):
     if lane == 'subscription':
-        for tool, args in [('codex', ['login', 'status']), ('kiro-cli', ['whoami'])]:
-            try:
-                run([tool, *args], '/', timeout=8)
-                return tool
-            except (OSError, ValueError, subprocess.TimeoutExpired):
-                continue
+        run(['codex', 'login', 'status'], '/', timeout=8)
+        return 'codex'
     elif cfg['model'] in [m['id'] for m in endpoint(cfg, '/models')['data']]:
         return cfg['model']
 
@@ -71,13 +67,11 @@ def generate(fleet, lane, cfg, provider, a):
         prompt += '\nPrevious attempt failed verification:\n' + a['feedback']
     if lane == 'subscription':
         with tempfile.TemporaryDirectory() as tmp:
-            if provider == 'codex':
-                out = Path(tmp) / 'answer'
-                run(['codex', 'exec', '--ephemeral', '--skip-git-repo-check', '-s', 'read-only',
-                     '-o', str(out), '-'], tmp, data=prompt, timeout=900)
-                answer = out.read_text()
-            else:
-                answer = run(['kiro-cli', 'chat', '--no-interactive', '--trust-tools=', prompt], tmp, timeout=900)
+            out = Path(tmp) / 'answer'
+            run(['codex', 'exec', '--model', 'gpt-6.2-sol', '-c', 'model_reasoning_effort="high"',
+                 '--ephemeral', '--skip-git-repo-check', '-s', 'read-only', '-o', str(out), '-'],
+                tmp, data=prompt, timeout=900)
+            answer = out.read_text()
     else:
         body = dict(model=provider, messages=[dict(role='user', content=prompt + '\n/no_think')],
                     stream=False, chat_template_kwargs={'enable_thinking': False})
@@ -148,14 +142,6 @@ def monitor(fleet, cfg, lane):
     while True:
         try:
             provider = detect(lane, cfg)
-            with fleet.lock:
-                kiro_busy = lane in fleet.active and fleet.online.get(lane) == 'kiro-cli'
-            if provider == 'codex' and (kiro_busy or retry.get(provider, 0) > time.monotonic()):
-                try:
-                    run(['kiro-cli', 'whoami'], '/', timeout=8)
-                    provider = 'kiro-cli'
-                except (OSError, ValueError, subprocess.TimeoutExpired):
-                    pass
             with fleet.lock:
                 if retry.get(provider, 0) > time.monotonic():
                     provider = None
