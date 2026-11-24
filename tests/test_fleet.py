@@ -69,7 +69,7 @@ class FleetTests(unittest.TestCase):
             source = root / 'imports/demo'
             change = source / 'openspec/changes/active'
             change.mkdir(parents=True)
-            (change / 'tasks.md').write_text('- [ ] 1.1 Remaining')
+            (change / 'tasks.md').write_text('- [x] 1.1 Done\n- [ ] 7.2 Remaining')
             fleet.run(['git', 'init', '-b', 'main'], source)
             fleet.run(['git', 'add', '.'], source)
             fleet.run(['git', '-c', 'user.name=Test', '-c', 'user.email=test@localhost',
@@ -80,5 +80,32 @@ class FleetTests(unittest.TestCase):
             self.assertEqual(fleet.run(['git', 'branch', '--show-current'], repo), 'sloth/demo')
             self.assertEqual(fleet.run(['git', 'rev-parse', 'HEAD^'], repo),
                              fleet.run(['git', 'rev-parse', 'HEAD'], source))
-            self.assertIn('explore', f.tasks(repo))
+            f.online['subscription'] = True
+            attempt = f.claim('subscription')
+            self.assertEqual(attempt['id'], 'dispatch')
+            with self.assertRaisesRegex(ValueError, 'original ID'):
+                f.finish('subscription', attempt, {'tasks': [{'id': '1.1'}]})
+            # Failed attempts keep their worktree; a retry gets its own token.
+            del f.active['subscription']
+            attempt = f.claim('subscription')
+            f.finish('subscription', attempt, {'tasks': [
+                dict(id='7.2', floor=1, deps=[], read=[], edit=[], check=['true'], evidence='Inspect tests')]})
+            del f.active['subscription']
+            self.assertIsNone(f.claim('subscription'))
+            stage, revision, docs = f.review(repo)
+            self.assertEqual(stage, 'dispatch')
+            self.assertIn('- [x] 1.1 Done', docs['tasks.md'])
+            f.approve(repo, stage, revision)
+            self.assertEqual(list(f.tasks(repo)), ['7.2'])
+            work = f.claim('subscription')
+            real = fleet.run
+            def checked(args, cwd, **kw):
+                if args[0] != 'podman':
+                    return real(args, cwd, **kw)
+                self.assertEqual(args[-1], 'true')
+            with patch.object(fleet, 'run', checked), patch.dict('os.environ', SLOTH_CHECK_IMAGE='test'):
+                f.finish('subscription', work, {'files': {}})
+            self.assertIn('- [x] 7.2 Remaining', fleet.import_checklist(repo).read_text())
+            self.assertFalse(f.tasks(repo))
+            self.assertFalse((repo / fleet.CHANGE).exists())
             self.assertFalse(f.import_choices())

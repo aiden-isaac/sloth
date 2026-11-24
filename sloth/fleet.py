@@ -9,7 +9,7 @@ import tempfile
 import threading
 import uuid
 
-from .plan import SAFE_CHANGE, task_path
+from .plan import SAFE_CHANGE, TASK, task_path
 
 
 def run(args, cwd, *, data=None, timeout=90, preserve=False):
@@ -38,7 +38,25 @@ array order 1.1, 1.2 etc. Declare all needed inputs and parallelize independent 
 Put objective checks in the plan, anticipate files created by predecessors."""
 
 
-def validate_tasks(tasks):
+def import_checklist(repo):
+    meta = repo / '.fleet-import.json'
+    if meta.exists():
+        change = json.loads(meta.read_text())['change']
+        return task_path(repo, f'openspec/changes/{change}/tasks.md', exists=True)
+
+
+def checklist_items(text):
+    items = {m[4]: (m[2] == ' ', m[5]) for m in TASK.finditer(text)}
+    if not items or len(items) != len(re.findall(r'(?m)^\s*- \[', text)):
+        raise ValueError('Expected checkboxes with unique numbered task IDs')
+    return items
+
+
+def stable_checklist(text):
+    return TASK.sub(lambda m: m[1] + ' ' + m[3], text)
+
+
+def validate_tasks(tasks, imported=False):
     seen = set()
     if not isinstance(tasks, list) or not tasks:
         raise ValueError('A project needs tasks')
@@ -50,13 +68,13 @@ def validate_tasks(tasks):
         for field in ('deps', 'read', 'edit', 'check'):
             if not isinstance(t[field], list) or not all(isinstance(s, str) and s for s in t[field]):
                 raise ValueError('Invalid task field ' + field)
-        if not set(t['deps']) <= seen or not t['edit'] or not t['check']:
+        if not set(t['deps']) <= seen or (not imported and not t['edit']) or not t['check']:
             raise ValueError('Invalid dependency, edit scope or acceptance check')
         for s in t['edit'] + t['read']:
             p = Path(s)
             if p.is_absolute() or str(p) != s or s == '.' or any(x.startswith('.') for x in p.parts) or p.parts[0] in ('openspec', 'BRIEF.md', 'QUESTION.md', 'EXPLORATION.md'):
                 raise ValueError('Invalid project path ' + s)
-        seen.add(f'1.{i}')
+        seen.add(t['id'] if imported else f'1.{i}')
 
 
 class Fleet:
@@ -112,8 +130,8 @@ class Fleet:
             clone = Path(directory) / 'checkout'
             run(['git', 'clone', '--no-local', '--', str(source), str(clone)], self.home.parent)
             base = run(['git', 'rev-parse', 'HEAD'], clone)
-            task_path(clone, f'openspec/changes/{change}/tasks.md', exists=True)
-            reserved = [CHANGE, 'BRIEF.md', 'EXPLORATION.md', 'QUESTION.md', '.fleet-import.json',
+            checklist_items(task_path(clone, f'openspec/changes/{change}/tasks.md', exists=True).read_text())
+            reserved = ['.approved-dispatch', '.fleet-dispatch.json', '.fleet-dispatch.tmp', 'BRIEF.md', 'EXPLORATION.md', 'QUESTION.md', '.fleet-import.json',
                         '.fleet-import.tmp', '.fleet-assignments.tmp', '.fleet-assignments.json', '.approved-proposal', '.approved-exploration']
             if any(os.path.lexists(clone / name) for name in reserved):
                 raise ValueError('Source already uses a reserved fleet path')
@@ -133,7 +151,20 @@ class Fleet:
 
     def review(self, repo):
         target = repo / CHANGE
-        if (target / 'fleet.json').exists():
+        checklist = import_checklist(repo)
+        if checklist:
+            manifest = repo / '.fleet-dispatch.json'
+            if not manifest.exists():
+                return
+            data = json.loads(manifest.read_text())
+            source = checklist.read_text()
+            ids = {t['id'] for t in data['tasks']}
+            if (data['source'] != stable_checklist(source)
+                    or any(todo and key not in ids for key, (todo, _) in checklist_items(source).items())):
+                return
+            stage = 'dispatch'
+            docs = {'tasks.md': source, 'Dispatch details': json.dumps(data['tasks'], indent=2)}
+        elif (target / 'fleet.json').exists():
             stage = 'proposal'
             paths = ['proposal.md', 'design.md', 'specs/project/spec.md', 'tasks.md', 'fleet.json']
             docs = {name: (target / name).read_text() for name in paths}
@@ -144,22 +175,43 @@ class Fleet:
             docs = {'EXPLORATION.md': (repo / 'EXPLORATION.md').read_text()}
         else:
             return
-        revision = hashlib.sha256(json.dumps(docs).encode()).hexdigest()
+        signed = docs
+        if stage == 'dispatch':
+            signed = dict(docs, **{'tasks.md': stable_checklist(source)})
+        revision = hashlib.sha256(json.dumps(signed).encode()).hexdigest()
         receipt = repo / ('.approved-' + stage)
         if not receipt.exists() or receipt.read_text() != revision:
-            return stage, revision, docs
+            return stage, hashlib.sha256(json.dumps(docs).encode()).hexdigest(), docs
 
     def approve(self, repo, stage, revision):
         pending = self.review(repo)
         if not pending or pending[:2] != (stage, revision):
             raise ValueError('Review has changed. Reload to see the current revision.')
-        (repo / ('.approved-' + stage)).write_text(revision)
+        approved = revision
+        if stage == 'dispatch':
+            docs = dict(pending[2])
+            docs['tasks.md'] = stable_checklist(docs['tasks.md'])
+            approved = hashlib.sha256(json.dumps(docs).encode()).hexdigest()
+        (repo / ('.approved-' + stage)).write_text(approved)
         self.commit(repo, 'Approve ' + stage + ' ' + revision[:12])
 
     def tasks(self, repo):
         manifest = repo / CHANGE / 'fleet.json'
         if self.review(repo):
             return {}
+        checklist = import_checklist(repo)
+        if checklist:
+            source = checklist.read_text()
+            todo = {key for key, (open_, _) in checklist_items(source).items() if open_}
+            if not todo:
+                return {}
+            dispatch = repo / '.fleet-dispatch.json'
+            if dispatch.exists():
+                data = json.loads(dispatch.read_text())
+                mapped = {t['id']: t for t in data['tasks']}
+                if data['source'] == stable_checklist(source) and todo <= mapped.keys():
+                    return {k: mapped[k] for k in mapped if k in todo}
+            return {'dispatch': dict(title='Prepare dispatch review', floor=3, deps=[], edit=[], read=[])}
         if not manifest.exists():
             key = 'plan' if (repo / 'EXPLORATION.md').exists() else 'explore'
             return {key: dict(title='Draft proposal' if key == 'plan' else 'Explore project', floor=3, deps=[], edit=[], read=[])}
@@ -221,6 +273,8 @@ class Fleet:
                      base=run(['git', 'rev-parse', 'HEAD'], repo),
                      feedback=self.feedback.get((repo.name, key)))
             receipt = repo / ('.approved-exploration' if key == 'plan' else '.approved-proposal')
+            if key != 'dispatch' and import_checklist(repo):
+                receipt = repo / '.approved-dispatch'
             if receipt.exists():
                 a['review_receipt'] = receipt.name
                 a['revision'] = receipt.read_text()
@@ -230,6 +284,8 @@ class Fleet:
     def check_attempt(self, repo, lane, attempt):
         if self.active.get(lane) != attempt or self.review(repo):
             raise ValueError('Attempt superseded')
+        if import_checklist(repo) and attempt['id'] not in self.tasks(repo):
+            raise ValueError('Imported checklist changed')
         if 'revision' in attempt and (repo / attempt['review_receipt']).read_text() != attempt['revision']:
             raise ValueError('Attempt superseded by a revised plan')
 
@@ -239,6 +295,27 @@ class Fleet:
         wt.parent.mkdir(exist_ok=True)
         run(['git', 'worktree', 'add', '--detach', str(wt), a['base']], repo)
         target = wt / CHANGE
+        checklist = import_checklist(wt)
+        if a['id'] == 'dispatch':
+            source = checklist.read_text()
+            items = checklist_items(source)
+            todo = {k for k, (open_, _) in items.items() if open_}
+            tasks = result['tasks']
+            if len(tasks) != len(todo) or {t['id'] for t in tasks} != todo:
+                raise ValueError('Dispatch must cover each unchecked original ID exactly once')
+            for t in tasks:
+                if not isinstance(t.get('evidence'), str) or not t['evidence'].strip():
+                    raise ValueError('Include evidence or verification gaps for ' + t['id'])
+                t['title'] = items[t['id']][1]
+            validate_tasks(tasks, imported=True)
+            with self.lock:
+                self.check_attempt(repo, lane, a)
+                if import_checklist(repo).read_text() != source:
+                    raise ValueError('Checklist changed while preparing review')
+                write(repo / '.fleet-dispatch.json', dict(source=stable_checklist(source), tasks=tasks))
+                self.commit(repo, 'Prepare dispatch review for imported checklist')
+            run(['git', 'worktree', 'remove', str(wt)], repo)
+            return
         if a['id'] in ('explore', 'plan') and 'question' in result:
             question = result['question']
             if not isinstance(question, str) or not question.strip():
@@ -273,13 +350,13 @@ class Fleet:
             run(['openspec', 'validate', 'initial-project', '--strict', '--no-interactive'], wt)
         else:
             files = result['files']
-            if not files or not set(files) <= set(a['task']['edit']):
+            if (not files and not checklist) or not set(files) <= set(a['task']['edit']):
                 raise ValueError('Result outside assigned edit scope')
             for name, content in files.items():
                 path = task_path(wt, name)
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(content)
-        if a['id'] != 'plan':
+        if a['id'] != 'plan' and run(['git', 'status', '--porcelain'], wt):
             self.commit(wt, 'Implement ' + a['id'])
         while True:
             with self.lock:
@@ -296,9 +373,9 @@ class Fleet:
                 if run(['git', 'rev-parse', 'HEAD'], repo) != head:
                     continue
                 if a['id'] != 'plan':
-                    checklist = target / 'tasks.md'
-                    checklist.write_text(checklist.read_text().replace('- [ ] ' + a['id'] + ' ',
-                                                                        '- [x] ' + a['id'] + ' ', 1))
+                    path = checklist or target / 'tasks.md'
+                    path.write_text(TASK.sub(lambda m: m[1] + 'x' + m[3] if m[4] == a['id']
+                                             else m[0], path.read_text()))
                 self.commit(wt, 'Accept ' + a['id'])
                 run(['git', 'merge', '--ff-only', run(['git', 'rev-parse', 'HEAD'], wt)], repo)
                 run(['git', 'worktree', 'remove', str(wt)], repo)

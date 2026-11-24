@@ -17,7 +17,7 @@ import time
 import urllib.request
 from urllib.parse import parse_qs
 
-from .fleet import Fleet, LANES, PLAN, run
+from .fleet import Fleet, LANES, PLAN, import_checklist, run
 
 
 def endpoint(cfg, route, body=None):
@@ -41,7 +41,27 @@ def detect(lane, cfg):
 def generate(fleet, lane, cfg, provider, a):
     repo = fleet.repo(a['project'])
     brief = (repo / 'BRIEF.md').read_text()
-    if a['id'] == 'explore':
+    checklist = import_checklist(repo)
+    if a['id'] == 'dispatch':
+        names = run(['git', 'ls-files'], repo).splitlines()
+        evidence = {}
+        for name in names:
+            path = repo / name
+            if (not path.is_symlink() and path.is_file()
+                    and (checklist.parent in path.parents or name.startswith(('tests/', 'harness/')))
+                    and path.suffix in ('.md', '.py')):
+                evidence[name] = path.read_text(errors='replace')[:4000]
+        prompt = ('Prepare dispatch metadata for the EXISTING checklist. Return JSON with tasks '
+                  'in dependency order, exactly once per unchecked original id, skipping checked IDs. '
+                  'Each object has id, floor (1 laptop routine, 2 homelab intermediate, 3 frontier), '
+                  'deps (earlier unchecked IDs only), edit and read (relative non-hidden text file '
+                  'paths outside openspec), check (nonempty command argv for a read-only offline '
+                  'Ubuntu container), evidence (cite files indicating existing work or missing '
+                  'verification). Use empty edit for verification-only work. Preserve scope and '
+                  'parallelize independent tasks. Flag unmet runtime prerequisites honestly. '
+                  'Do not write a proposal. Full checklist:\n' + checklist.read_text()
+                  + '\nTracked files:\n' + '\n'.join(names) + '\nFile excerpts:\n' + json.dumps(evidence))
+    elif a['id'] == 'explore':
         prompt = ('Explore this project brief before proposing implementation. Describe goals, '
                   'constraints, options, tradeoffs, assumptions and a recommended direction. '
                   'Return JSON with a Markdown string named exploration, or a single question '
@@ -68,9 +88,9 @@ def generate(fleet, lane, cfg, provider, a):
         prompt = ('Implement the assigned task. Return a JSON object with one field named files. '
                   'Inside files use the exact assigned edit paths as keys and complete file contents as strings.\n'
                   + json.dumps(dict(brief=brief, task=a['task'], files=files,
-                                    spec=(repo / 'openspec/changes/initial-project/specs/project/spec.md').read_text())))
+                                    spec=(checklist or repo / 'openspec/changes/initial-project/specs/project/spec.md').read_text())))
     imported = repo / '.fleet-import.json'
-    inspect_repo = imported.exists() and a['id'] in ('explore', 'plan')
+    inspect_repo = imported.exists() and a['id'] in ('explore', 'plan', 'dispatch')
     if inspect_repo:
         change = json.loads(imported.read_text())['change']
         prompt += (f'\nInspect this read-only Git checkout and openspec/changes/{change}/. '
@@ -90,13 +110,13 @@ def generate(fleet, lane, cfg, provider, a):
         if lane == 'laptop':
             paths = {path: {'type': 'string'} for path in a['task']['edit']}
             schema = {'type': 'object', 'required': ['files'], 'properties': {
-                'files': {'type': 'object', 'properties': paths, 'minProperties': 1,
+                'files': {'type': 'object', 'properties': paths, 'minProperties': 0 if checklist else 1,
                           'additionalProperties': False}}, 'additionalProperties': False}
             body['response_format'] = {'type': 'json_schema', 'json_schema': {
                 'name': 'edited_files', 'schema': schema}}
         result = endpoint(cfg, '/chat/completions', body)
         answer = result['choices'][0]['message']['content']
-    fields = {'explore': {'exploration', 'question'}, 'plan': {'tasks', 'question'}}
+    fields = {'dispatch': {'tasks'}, 'explore': {'exploration', 'question'}, 'plan': {'tasks', 'question'}}
     decoder = json.JSONDecoder()
     for i, ch in enumerate(answer):
         if ch == '{':
@@ -223,10 +243,23 @@ def serve():
                         stage, revision, docs = pending
                         rows.append('<h4>Review ' + stage + '</h4>')
                         for name, content in docs.items():
+                            if stage == 'dispatch' and name == 'Dispatch details':
+                                for t in json.loads(content):
+                                    title = html.escape(t['id'] + ' ' + t['title'])
+                                    rows.append('<details open><summary>' + title + '</summary><dl>')
+                                    for label, value in [('Minimum worker', LANES[t['floor'] - 1]),
+                                                         ('Depends on', ', '.join(t['deps']) or 'None'),
+                                                         ('Edit', ', '.join(t['edit']) or 'Verification only'),
+                                                         ('Read', ', '.join(t['read']) or 'None'),
+                                                         ('Check (argv)', json.dumps(t['check'])),
+                                                         ('Evidence', t['evidence'])]:
+                                        rows.append('<dt>' + label + '</dt><dd>' + html.escape(value) + '</dd>')
+                                    rows.append('</dl></details>')
+                                continue
                             rows.append('<details open><summary>' + html.escape(name) + '</summary><pre>'
                                         + html.escape(content) + '</pre></details>')
                         label = ('Generate proposal' if stage == 'exploration'
-                                 else 'Approve proposal and start queue')
+                                 else 'Approve dispatch' if stage == 'dispatch' else 'Approve proposal and start queue')
                         rows.append(form + f'<input type="hidden" name="project" value="{repo.name}">'
                                     + f'<input type="hidden" name="review" value="{stage}">'
                                     + f'<input type="hidden" name="revision" value="{revision}">'
