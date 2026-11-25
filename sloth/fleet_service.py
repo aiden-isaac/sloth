@@ -59,7 +59,7 @@ def generate(fleet, lane, cfg, provider, a):
                   'Ubuntu container), evidence (cite files indicating existing work or missing '
                   'verification). Use empty edit for verification-only work. Preserve scope and '
                   'parallelize independent tasks. Flag unmet runtime prerequisites honestly. '
-                  'Do not write a proposal. Full checklist:\n' + checklist.read_text()
+                  'Use only the supplied snapshot, do not invoke tools. Answer concisely. Full checklist:\n' + checklist.read_text()
                   + '\nTracked files:\n' + '\n'.join(names) + '\nFile excerpts:\n' + json.dumps(evidence))
     elif a['id'] == 'explore':
         prompt = ('Explore this project brief before proposing implementation. Describe goals, '
@@ -91,7 +91,7 @@ def generate(fleet, lane, cfg, provider, a):
                                     spec=(checklist or repo / 'openspec/changes/initial-project/specs/project/spec.md').read_text())))
     imported = repo / '.fleet-import.json'
     inspect_repo = imported.exists() and a['id'] in ('explore', 'plan', 'dispatch')
-    if inspect_repo:
+    if inspect_repo and a['id'] != 'dispatch':
         change = json.loads(imported.read_text())['change']
         prompt += (f'\nInspect this read-only Git checkout and openspec/changes/{change}/. '
                    'Account for existing implementation, tests and completed work. Cite file paths.')
@@ -100,9 +100,21 @@ def generate(fleet, lane, cfg, provider, a):
     if lane == 'subscription':
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / 'answer'
-            run(['codex', 'exec', '--model', 'gpt-6.2-sol', '-c', 'model_reasoning_effort="high"',
+            schema_args = []
+            if a['id'] == 'dispatch':
+                strings = {'type': 'array', 'items': {'type': 'string'}}
+                properties = dict(id={'type': 'string'}, floor={'type': 'integer', 'enum': [1, 2, 3]},
+                                  deps=strings, edit=strings, read=strings, check=strings,
+                                  evidence={'type': 'string'})
+                item = dict(type='object', properties=properties, required=list(properties),
+                            additionalProperties=False)
+                schema = Path(tmp) / 'dispatch-schema.json'
+                schema.write_text(json.dumps(dict(type='object', required=['tasks'],
+                    properties={'tasks': {'type': 'array', 'items': item}}, additionalProperties=False)))
+                schema_args = ['--output-schema', str(schema)]
+            run(['codex', 'exec', *schema_args, '--model', 'gpt-6.2-sol', '-c', 'model_reasoning_effort="high"',
                  '--ephemeral', '--skip-git-repo-check', '-s', 'read-only', '-o', str(out), '-'],
-                repo if inspect_repo else tmp, data=prompt, timeout=900)
+                repo if inspect_repo and a['id'] != 'dispatch' else tmp, data=prompt, timeout=900)
             answer = out.read_text()
     else:
         body = dict(model=provider, messages=[dict(role='user', content=prompt + '\n/no_think')],
