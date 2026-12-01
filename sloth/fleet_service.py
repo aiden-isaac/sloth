@@ -234,6 +234,8 @@ def serve():
                 for lane in LANES:
                     a = fleet.active.get(lane)
                     status = [fleet.online.get(lane) or 'unavailable', fleet.controls.get(lane, 'enabled')]
+                    if not fleet.available(lane):
+                        status.append('availability off')
                     if a:
                         status.append(a['project'] + '/' + a['id'])
                     if fleet.errors.get(lane):

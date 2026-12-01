@@ -1,5 +1,8 @@
+import os
+import subprocess
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from sloth import fleet
@@ -12,6 +15,7 @@ class FleetTests(unittest.TestCase):
             f.create('demo', 'demo')
             repo = f.repo('demo')
             f.online.update(dict.fromkeys(fleet.LANES, True))
+            (f.home / fleet.GATED['laptop']).touch()
             exploration = f.claim('subscription')
             self.assertEqual(exploration['id'], 'explore')
             f.finish('subscription', exploration, {'exploration': 'Options and tradeoffs'})
@@ -109,3 +113,85 @@ class FleetTests(unittest.TestCase):
             self.assertFalse(f.tasks(repo))
             self.assertFalse((repo / fleet.CHANGE).exists())
             self.assertFalse(f.import_choices())
+
+    def test_laptop_availability_gates_new_dispatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / 'imports/demo'
+            change = source / 'openspec/changes/active'
+            change.mkdir(parents=True)
+            (change / 'tasks.md').write_text('- [ ] 1.1 Routine work')
+            fleet.run(['git', 'init', '-b', 'main'], source)
+            fleet.run(['git', 'add', '.'], source)
+            fleet.run(['git', '-c', 'user.name=Test', '-c', 'user.email=test@localhost',
+                      'commit', '-m', 'Work'], source)
+            f = fleet.Fleet(root / 'projects')
+            f.import_project('demo/active')
+            repo = f.repo('demo')
+            f.online.update(dict.fromkeys(fleet.LANES, True))
+            dispatch = f.claim('subscription')
+            f.finish('subscription', dispatch, {'tasks': [
+                dict(id='1.1', floor=1, deps=[], read=[], edit=[], check=['true'],
+                     evidence='Routine')]})
+            del f.active['subscription']
+            f.approve(repo, *f.review(repo)[:2])
+            self.assertEqual(list(f.tasks(repo)), ['1.1'])
+            flag = f.home / fleet.GATED['laptop']
+            # A reachable endpoint is not enough: without the flag the lane stays unavailable
+            # for new work, even though it meets the task's floor.
+            self.assertFalse(f.available('laptop'))
+            self.assertIsNone(f.claim('laptop'))
+            # Ungated lanes ignore the signal.
+            self.assertTrue(f.available('jarlaxle'))
+            # Toggling availability on makes the lane eligible for new work.
+            flag.touch()
+            self.assertTrue(f.available('laptop'))
+            claimed = f.claim('laptop')
+            self.assertEqual(claimed['id'], '1.1')
+            # Toggling back off blocks further claims but leaves the in-flight attempt running.
+            flag.unlink()
+            self.assertFalse(f.available('laptop'))
+            self.assertEqual(f.active['laptop'], claimed)
+            del f.active['laptop']
+            self.assertIsNone(f.claim('laptop'))
+
+    def test_toggle_script_flips_persisted_flag(self):
+        script = Path(__file__).resolve().parents[1] / 'deploy' / 'sloth-laptop-available'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / 'bin'
+            bin_dir.mkdir()
+            home = root / 'fleet-home'
+            home.mkdir()
+            flag = home / 'laptop.available'
+            # Stub ssh so the remote commands run against a local fleet home, and stub
+            # systemctl so the GPU unit management is observable without real units.
+            calls = root / 'systemctl.log'
+            (bin_dir / 'ssh').write_text(
+                '#!/usr/bin/env bash\n'
+                'while [[ "$1" == -* ]]; do [[ "$1" == -o ]] && shift; shift; done\n'
+                'shift\nexec bash -c "$*"\n')
+            (bin_dir / 'systemctl').write_text(
+                f'#!/usr/bin/env bash\necho "$@" >> {calls}\n')
+            (bin_dir / 'notify-send').write_text('#!/usr/bin/env bash\nexit 0\n')
+            for name in ('ssh', 'systemctl', 'notify-send'):
+                (bin_dir / name).chmod(0o755)
+            env = dict(os.environ, PATH=f'{bin_dir}:{os.environ["PATH"]}',
+                       SLOTH_HOST='stub', SLOTH_FLAG=str(flag))
+
+            def run_toggle(action):
+                return subprocess.run([str(script), action], env=env, capture_output=True,
+                                      text=True, check=True)
+
+            self.assertFalse(flag.exists())
+            run_toggle('on')
+            self.assertTrue(flag.exists())
+            run_toggle('toggle')
+            self.assertFalse(flag.exists())
+            run_toggle('toggle')
+            self.assertTrue(flag.exists())
+            run_toggle('off')
+            self.assertFalse(flag.exists())
+            log = calls.read_text()
+            self.assertIn('start sloth-laptop-model', log)
+            self.assertIn('stop sloth-laptop-model', log)

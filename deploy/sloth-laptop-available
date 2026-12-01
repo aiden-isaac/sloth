@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Toggle whether this laptop offers its model lane to the fleet coordinator on jarlaxle.
+#
+# Availability is a flag file in the coordinator's fleet home. This script writes it
+# over the existing SSH link (the same one sloth-fleet-link uses) so the laptop pushes
+# the signal without exposing any new network service. The coordinator reads the flag
+# while claiming new tasks: an unavailable lane is never dispatched new work, while any
+# in-flight task keeps running under the usual drain semantics.
+#
+# Usage: sloth-laptop-available [on|off|toggle]   (default: toggle)
+#
+# Config via environment (override in the Hyprland bind or a wrapper):
+#   SLOTH_HOST        SSH host of the coordinator            (default: jarlaxle)
+#   SLOTH_FLAG        flag path in the coordinator fleet home (default below)
+#   SLOTH_MODEL_UNIT  systemd --user model unit to follow     (default: sloth-laptop-model)
+#   SLOTH_MANAGE_UNIT 1 to start/stop the model unit, 0 to leave it alone (default: 1)
+set -euo pipefail
+
+host="${SLOTH_HOST:-jarlaxle}"
+flag="${SLOTH_FLAG:-.local/share/sloth-fleet/laptop.available}"
+unit="${SLOTH_MODEL_UNIT:-sloth-laptop-model}"
+manage="${SLOTH_MANAGE_UNIT:-1}"
+
+remote() { ssh -o BatchMode=yes "$host" "$@"; }
+
+current() { remote "test -e ${flag} && echo on || echo off"; }
+
+action="${1:-toggle}"
+case "$action" in
+  toggle) [ "$(current)" = on ] && action=off || action=on ;;
+  on|off) ;;
+  *) echo "usage: sloth-laptop-available [on|off|toggle]" >&2; exit 2 ;;
+esac
+
+if [ "$action" = on ]; then
+  [ "$manage" = 1 ] && systemctl --user start "$unit"
+  remote "mkdir -p \"\$(dirname ${flag})\" && touch ${flag}"
+  notify="laptop available to fleet"
+else
+  remote "rm -f ${flag}"
+  [ "$manage" = 1 ] && systemctl --user stop "$unit"
+  notify="laptop withdrawn from fleet"
+fi
+
+command -v notify-send >/dev/null 2>&1 && notify-send "Sloth" "$notify" || true
+echo "$notify"

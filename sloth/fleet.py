@@ -27,6 +27,9 @@ def write(path, data):
 
 CHANGE = Path('openspec/changes/initial-project')
 LANES = ('laptop', 'jarlaxle', 'subscription')
+# Lanes gated on an explicit availability signal the owner pushes into the fleet home.
+# The laptop writes its flag over the existing SSH link; absence means unavailable.
+GATED = {'laptop': 'laptop.available'}
 PLAN = """Explore the brief, documenting assumptions and design decisions. Propose a spec-driven
 OpenSpec change named initial-project. Return JSON only with fields proposal, design, spec
 (Markdown strings, spec includes ## ADDED Requirements, ### Requirement: and #### Scenario:
@@ -88,6 +91,10 @@ class Fleet:
         self.controls = json.loads(self.settings.read_text()) if self.settings.exists() else {}
         self.errors = {}
         self.feedback = {}
+
+    def available(self, lane):
+        flag = GATED.get(lane)
+        return flag is None or (self.home / flag).exists()
 
     def repo(self, project):
         if not re.fullmatch('[a-z][a-z0-9-]{0,62}', project):
@@ -251,7 +258,8 @@ class Fleet:
         return sorted(p for p in self.home.iterdir() if (p / 'BRIEF.md').is_file())
 
     def claim(self, lane):
-        if self.controls.get(lane, 'enabled') != 'enabled' or lane in self.active or not self.online.get(lane):
+        if (self.controls.get(lane, 'enabled') != 'enabled' or lane in self.active
+                or not self.online.get(lane) or not self.available(lane)):
             return
         candidates = []
         for repo in self.projects():

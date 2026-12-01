@@ -10,6 +10,18 @@ Set a lane to **drain** to finish its task, **offline** to revoke it, or **enabl
 
 On restart, Git supplies the authoritative accepted tasks. Unaccepted work can be reissued. Failed check worktrees remain in the projects directory under `.attempts` for inspection. Service logs are available with `journalctl --user -u sloth-fleet` on Jarlaxle. Laptop units are `sloth-fleet-link` and `sloth-laptop-model`. Stopping the latter releases the model process and its GPU allocations.
 
+## Laptop availability gate
+
+The laptop lane answers its model probe only part of the time, so a reachable endpoint alone must not pull work onto a machine you are actively using. The coordinator gates the laptop lane on an explicit availability signal in addition to the ten-second endpoint probe. The signal is a flag file `laptop.available` in the fleet home. While the flag is absent the coordinator treats the lane as unavailable for new work and never claims a task for it, even when the endpoint answers. Any task already running keeps going under the normal drain rules; the gate only blocks fresh dispatch. The dashboard shows `availability off` next to a withdrawn lane. Only the laptop lane is gated; Jarlaxle and the subscription stay always available.
+
+The laptop pushes the flag over the existing SSH link rather than exposing a new service: `deploy/sloth-laptop-available` runs `ssh jarlaxle` to create or remove the flag in the coordinator fleet home, reusing the same connection as `sloth-fleet-link`. Toggling **on** also starts the model unit and toggling **off** stops it to release the GPU; set `SLOTH_MANAGE_UNIT=0` to leave the unit alone, or override `SLOTH_HOST`, `SLOTH_FLAG` and `SLOTH_MODEL_UNIT` as needed. Install the script on the laptop (for example `install -m755 deploy/sloth-laptop-available ~/.local/bin/`) and bind a Hyprland key to flip it:
+
+```
+bind = SUPER SHIFT, A, exec, ~/.local/bin/sloth-laptop-available toggle
+```
+
+Use `sloth-laptop-available on` or `off` for an explicit state. A desktop notification and stdout line report the resulting state.
+
 Deployment unit files and the endpoint configuration are under `deploy/`. The server reads `config.json` and `password` in its fleet home. Endpoint API keys stay in their existing host-side key files.
 
 To import an existing project, place a clean trusted clone under `~/.local/share/sloth-fleet/imports/<lowercase-slug>` on Jarlaxle. Choose its repository and OpenSpec change in **Import existing project**. Sloth clones the committed checkout into its project store and prepares dispatch metadata on a dedicated `sloth/<slug>` branch. The dashboard shows the original checklist alongside proposed worker capability, dependencies, file scopes, acceptance commands and evidence for each unchecked ID. **Approve dispatch** releases eligible tasks. The fleet stores dispatch metadata in `.fleet-dispatch.json` and marks the original checklist after acceptance. Fleet control filenames must be available, and the source checklist must use unique numbered task IDs. Upstream pushes are manual.
