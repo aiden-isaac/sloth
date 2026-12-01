@@ -120,8 +120,7 @@ class FleetTests(unittest.TestCase):
                 f.finish('kiro-cli', attempt, result)
             self.assertIn('- [x] 1.1', (repo / fleet.CHANGE / 'tasks.md').read_text())
 
-
-
+    def test_import_preserves_source_history_on_separate_branch(self):
         from pathlib import Path
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
