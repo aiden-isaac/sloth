@@ -8,6 +8,7 @@ import re
 import math
 import time
 
+from . import draft
 from .editor import editor_args, execute, prepare_aider, prompt
 from .isolation import sandbox
 from .plan import TASK, baseline, check_pinned, contract, discover, task_path
@@ -20,7 +21,8 @@ from .report import metrics
 
 
 def work_plan(state):
-    plan = contract(discover(state['work'], state['change'], state['config']['tools']['openspec']))
+    plan = (draft.plan(state['work']) if state.get('draft_manifest') else
+            contract(discover(state['work'], state['change'], state['config']['tools']['openspec'])))
     plan['source_project'] = Path(state['project'])
     check_pinned(plan, state['pinned'])
     return plan
@@ -170,6 +172,9 @@ def failure_kind(result, evidence, checked, feedback):
 def summary(state):
     result = {name: state[name] for name in ('project', 'change', 'branch', 'base', 'head', 'work',
                                             'completed', 'initial_done', 'attempts', 'phase', 'error')}
+    result['mode'] = state.get('mode', 'verified')
+    if result['mode'] == 'draft':
+        result['draft_results'] = state.get('draft_results', {})
     result['ready'] = state['phase'] == 'ready'
     result['last_check'] = state.get('last_check')
     result['metrics'] = metrics(state)
@@ -210,14 +215,23 @@ def drive(directory):
             if state.get('manual_pending'):
                 raise ValueError('Manual handoff awaits verification; use sloth verify RUN or resume')
             plan = work_plan(state)
-            reconcile(plan, state)
+            unchecked = state.get('mode') == 'draft'
+            if unchecked:
+                if (git(plan['project'], 'rev-parse', 'HEAD') != state['head']
+                        or git(plan['project'], 'branch', '--show-current') != state['branch']):
+                    raise ValueError('Draft worktree history changed')
+                state['error'] = None
+            else:
+                reconcile(plan, state)
             runtime = prepare_aider(state['config'], state_home() / 'tokenizers')
-            if not state.get('baseline_passed'):
+            if not unchecked and not state.get('baseline_passed'):
                 baseline(plan, lambda args: check(plan, args, state, directory / 'baseline.log', 'baseline'))
                 state['baseline_passed'] = True
                 save(directory, state)
             for task in plan['tasks']:
                 if task['id'] in state['initial_done'] + state['completed']:
+                    continue
+                if unchecked and task['id'] in state['attempts']:
                     continue
                 if boundary_pause(state):
                     return state
@@ -227,7 +241,12 @@ def drive(directory):
                     path = task_path(plan['project'], name)
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.touch(exist_ok=True)
-                allowed_diff(plan, task, state)
+                if unchecked:
+                    task = dict(task, acceptance=task['acceptance'] +
+                                '\nUnchecked draft: focus on implementation. Skip checks and approvals. '
+                                'Never claim a test, measurement or human review occurred.')
+                else:
+                    allowed_diff(plan, task, state)
                 logs = directory / task['id']
                 logs.mkdir(exist_ok=True, mode=0o700)
                 while state['attempts'].get(task['id'], 0) < 3:
@@ -249,6 +268,10 @@ def drive(directory):
                     state['editor_result'] = result
                     state['request_evidence'] = evidence
                     (logs / f'{number}.request.json').write_text(json.dumps(evidence, indent=2))
+                    if unchecked:
+                        state.setdefault('draft_results', {})[task['id']] = result
+                        save(directory, state)
+                        break
                     allowed_diff(plan, task, state)
                     checked = False
                     if result['exit'] == 0 and result['outcome'] == 'completed':
@@ -280,7 +303,12 @@ def drive(directory):
                 else:
                     raise ValueError(f'Task {task["id"]} exhausted three attempts; inspect {logs}')
             if not boundary_pause(state):
-                integration(plan, state)
+                if unchecked:
+                    state.update(phase='draft_finished', task=None, finished_at=state.get('finished_at', time.time()))
+                    save(directory, state)
+                    summary(state)
+                else:
+                    integration(plan, state)
         except (ValueError, OSError, subprocess.SubprocessError, KeyboardInterrupt) as exc:
             state.update(resume_phase=state['phase'], phase='paused', error=str(exc) or 'Interrupted by user')
             save(directory, state)
@@ -297,12 +325,15 @@ def set_duration(state, seconds):
         save(state['directory'], state)
 
 
-def start(project, change, profile_name, config, duration=None):
-    plan = contract(discover(project, change, config['tools']['openspec']))
+def start(project, change, profile_name, config, duration=None, unchecked=False, manifest=False):
+    if manifest and not unchecked:
+        raise ValueError('Draft briefs require unchecked draft mode')
+    plan = draft.plan(project) if manifest else contract(discover(project, change, config['tools']['openspec']))
     value = profile(config, profile_name)
     facts = preflight(value, config, state_home())
     prepare_aider(config, state_home() / 'tokenizers')
-    directory, state = create(plan, profile_name, value, facts, config)
+    directory, state = create(plan, profile_name, value, facts, config,
+                              mode='draft' if unchecked else 'verified', manifest=manifest)
     set_duration(state, duration)
     print(f'Run directory: {directory}', flush=True)
     return drive(directory)
@@ -332,6 +363,8 @@ def resume(directory, config=None, duration=None):
 def verify(directory):
     with lock(directory):
         state = load(directory)
+        if state.get('mode') == 'draft':
+            raise ValueError('Unchecked drafts do not have verification checkpoints')
         state.update(pause_requested=False, stop_requested=False)
         try:
             plan = work_plan(state)

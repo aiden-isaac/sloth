@@ -13,7 +13,7 @@ Python 3.11+, Git, OpenSpec 2.1.1, bubblewrap with user namespaces and overlay
 support, GNU timeout, and systemd socket activation/proxy tools are required on
 Linux. Aider 0.86.2 is an external executable in its own environment. The initial
 interactive integration targets OpenCode 1.17.9. Start a compatible BigMoeOnEdge
-server separately on loopback; Sloth does not install engines or manage weights.
+server on loopback, either separately or with **B** in the dashboard. Sloth uses installed engines and weights.
 
 ```sh
 python3 -m venv .venv
@@ -94,3 +94,41 @@ for pause, stop, resume, manual repair, and review. Dependencies and tokenizer
 artifacts must be prepared before an offline session; Aider's tokenizer cache is
 kept separately under Sloth's state home. The harness never downloads model weights.
 
+
+### A new project entirely from the dashboard
+
+Start the dashboard with `.venv/bin/sloth` in a terminal. Press `?` to see all keys.
+For the laptop setup, press **F** and enter `~/.config/sloth/particle-test.json`
+to use the existing profile and Chromium runtime mounts.
+
+1. Press **N**, enter a new or empty folder, and describe what you want. Add each
+   task in execution order with its editable paths (for example, `index.html`).
+   An empty task title ends the list. Review it and press Enter to create the
+   Git repository and commit the project brief. Escape cancels before creation.
+2. Select a running, qualified profile with **m**. For a new endpoint, **M**
+   discovers the served model, suggests its loaded context, and saves your output
+   budget and deadline. Press **k** to qualify a new or changed profile. **B**
+   can launch an installed BigMoeOnEdge server and local GGUF on a free loopback
+   port as a user systemd service. Choose the optional `particle` preset to reuse
+   the RTX 4050 CUDA placement, cache and memory limits from the overnight run.
+   Press **U** to stop a dashboard-launched server before changing context. A newly
+   launched server logs to `journalctl --user -u sloth-bmoe-PORT` and can be
+   stopped with `systemctl --user stop sloth-bmoe-PORT`.
+3. Press **D** to run the selected brief (or an existing reviewed OpenSpec
+   change) as an unchecked draft. Each pending task gets one editor attempt.
+   Sloth records attempts before starting them, including interrupted attempts.
+   An editor failure leaves partial edits available and advances to the next
+   task. Endpoint, environment and protected-input errors still pause the run.
+4. Use **i** for measured durations and token usage, **l** for logs, **b** for a task-boundary pause, **s** to interrupt, and
+   **r** to resume. **w** shows the output worktree and **W** opens its folder. Open the files there,
+   including new uncommitted files. Closing the dashboard leaves the worker
+   running. A finished draft means every scheduled task was attempted.
+5. **a** still runs a reviewed OpenSpec change with independent checks and Git
+   checkpoints. To draft from an existing verified checkpoint, select the paused
+   run, use **w** to find its worktree, select that folder with **p**, then
+   start **D**. Like other new runs, it starts from committed HEAD.
+
+The project brief is `sloth-draft.json`. You can revise and commit it before a
+fresh run. The headless equivalent is `sloth --project PATH run draft --brief
+--draft --profile NAME`. Draft runs keep their branch and worktree for review;
+they do not mark task checkboxes verified or merge changes.

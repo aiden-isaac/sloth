@@ -17,6 +17,8 @@ def parser():
     commands = cli.add_subparsers(dest='command')
     run = commands.add_parser('run', help='Implement a reviewed change on a separate worktree')
     run.add_argument('change')
+    run.add_argument('--draft', action='store_true', help='One unchecked attempt per task')
+    run.add_argument('--brief', action='store_true', help='Use the project sloth-draft.json brief')
     run.add_argument('--profile', required=True)
     run.add_argument('--duration', type=float, help='Stop scheduling new tasks after this many seconds')
     for name in ('resume', 'verify'):
@@ -41,7 +43,7 @@ def main(argv=None):
                 raise ValueError('duration must be positive and finite')
         if args.command == 'run':
             from .runner import start
-            result = start(args.project, args.change, args.profile, config, args.duration)
+            result = start(args.project, args.change, args.profile, config, args.duration, args.draft, args.brief)
             print(f'{result["phase"]}: review branch {result["branch"]}')
             return 0
         if args.command == 'resume':

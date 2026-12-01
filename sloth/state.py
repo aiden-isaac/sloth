@@ -73,7 +73,7 @@ def lock(directory):
         yield
 
 
-def create(plan, profile_name, value, facts, config, run_id=None):
+def create(plan, profile_name, value, facts, config, run_id=None, mode='verified', manifest=False):
     project = plan['project'].resolve()
     tool = config['tools']['git']
     if Path(git(project, 'rev-parse', '--show-toplevel', tool=tool)).resolve() != project:
@@ -97,7 +97,7 @@ def create(plan, profile_name, value, facts, config, run_id=None):
     work = directory / 'work'
     branch = f'sloth/{plan["change"]}/{identifier}'
     git(project, 'worktree', 'add', '-b', branch, work, base, tool=tool)
-    state = {'version': 1, 'run_id': identifier, 'directory': str(directory), 'project': str(project),
+    state = {'mode': mode, 'draft_manifest': manifest, 'version': 1, 'run_id': identifier, 'directory': str(directory), 'project': str(project),
              'work': str(work), 'branch': branch, 'base': base, 'head': base,
              'change': plan['change'], 'profile_name': profile_name, 'profile': value,
              'identity': facts, 'config': config, 'pinned': pinned,
