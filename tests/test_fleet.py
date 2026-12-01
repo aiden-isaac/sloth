@@ -66,7 +66,62 @@ class FleetTests(unittest.TestCase):
                 self.assertEqual(real(['git', 'show', next_task['base'] + ':a'], repo), 'fresh')
                 self.assertEqual(fleet.Fleet(tmp).controls['laptop'], 'offline')
 
-    def test_import_preserves_source_history_on_separate_branch(self):
+    def test_kiro_cli_probe_manual_route_and_acceptance(self):
+        from sloth import fleet_service
+        # Discovery/probe: present binary returns its path; absent binary raises.
+        with patch.object(fleet_service, 'run', lambda *a, **k: ''):
+            self.assertEqual(fleet_service.detect('kiro-cli', {'bin': '/fake/kiro'}), '/fake/kiro')
+        def absent(*a, **k):
+            raise ValueError('not found')
+        with patch.object(fleet_service, 'run', absent):
+            with self.assertRaises(ValueError):
+                fleet_service.detect('kiro-cli', {'bin': '/fake/kiro'})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            f = fleet.Fleet(tmp)
+            f.create('demo', 'demo')
+            repo = f.repo('demo')
+            f.online.update(dict.fromkeys(fleet.LANES, True))
+            exploration = f.claim('subscription')
+            f.finish('subscription', exploration, {'exploration': 'Options and tradeoffs'})
+            del f.active['subscription']
+            f.approve(repo, *f.review(repo)[:2])
+            planner = f.claim('subscription')
+            tasks = [dict(title='Make a', floor=1, deps=[], read=[], edit=['a'], check=['true'])]
+            real = fleet.run
+            def command(args, cwd, **kw):
+                if args[0] not in ('openspec', 'podman'):
+                    return real(args, cwd, **kw)
+            with patch.object(fleet, 'run', command), patch.dict('os.environ', SLOTH_CHECK_IMAGE='test'):
+                f.finish('subscription', planner, dict(tasks=tasks, spec='spec', proposal='p', design='d'))
+                del f.active['subscription']
+                f.approve(repo, *f.review(repo)[:2])
+                # Manual routing: pin 1.1 to kiro-cli; ladder lanes skip it, kiro-cli claims it.
+                f.online['kiro-cli'] = True
+                f.assign('demo', '1.1', 'kiro-cli')
+                self.assertIsNone(f.claim('laptop'))
+                attempt = f.claim('kiro-cli')
+                self.assertEqual(attempt['id'], '1.1')
+                # Subprocess argv: capture argv and write the output file.
+                captured = {}
+                def kiro_run(args, cwd, **kw):
+                    if args[0] == '/fake/kiro':
+                        captured['args'] = args
+                        with open(args[-1], 'w') as fh:
+                            fh.write('{"files": {"a": "ok"}}')
+                        return ''
+                    return real(args, cwd, **kw)
+                cfg = {'bin': '/fake/kiro', 'args': ['exec', '--output']}
+                with patch.object(fleet_service, 'run', kiro_run):
+                    result = fleet_service.generate(f, 'kiro-cli', cfg, '/fake/kiro', attempt)
+                self.assertEqual(captured['args'][:3], ['/fake/kiro', 'exec', '--output'])
+                self.assertEqual(result, {'files': {'a': 'ok'}})
+                # Acceptance parity: result flows through the same path, marking the checkbox.
+                f.finish('kiro-cli', attempt, result)
+            self.assertIn('- [x] 1.1', (repo / fleet.CHANGE / 'tasks.md').read_text())
+
+
+
         from pathlib import Path
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

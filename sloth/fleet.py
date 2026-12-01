@@ -30,6 +30,8 @@ LANES = ('laptop', 'jarlaxle', 'subscription')
 # Lanes gated on an explicit availability signal the owner pushes into the fleet home.
 # The laptop writes its flag over the existing SSH link; absence means unavailable.
 GATED = {'laptop': 'laptop.available'}
+MANUAL_LANES = ('kiro-cli',)
+ALL_LANES = LANES + MANUAL_LANES
 PLAN = """Explore the brief, documenting assumptions and design decisions. Propose a spec-driven
 OpenSpec change named initial-project. Return JSON only with fields proposal, design, spec
 (Markdown strings, spec includes ## ADDED Requirements, ### Requirement: and #### Scenario:
@@ -228,7 +230,7 @@ class Fleet:
                 if f"- [x] 1.{i} {t['title']}" not in done}
 
     def control(self, lane, mode):
-        if lane not in LANES or mode not in ('enabled', 'drain', 'offline'):
+        if lane not in ALL_LANES or mode not in ('enabled', 'drain', 'offline'):
             raise ValueError('Unknown lane or mode')
         self.controls[lane] = mode
         write(self.settings, self.controls)
@@ -241,7 +243,7 @@ class Fleet:
 
     def assign(self, project, task, lane):
         t = self.tasks(self.repo(project))[task]
-        if lane and (lane not in LANES or LANES.index(lane) + 1 < t['floor']):
+        if lane and lane not in MANUAL_LANES and (lane not in LANES or LANES.index(lane) + 1 < t['floor']):
             raise ValueError('Assignment must meet the capability floor')
         repo = self.repo(project)
         assignments = self.assignments(repo)
@@ -269,8 +271,12 @@ class Fleet:
             assignments = self.assignments(repo)
             busy = [a for a in self.active.values() if a['project'] == repo.name]
             for key, t in tasks.items():
-                if (t['floor'] > LANES.index(lane) + 1 or set(t['deps']).intersection(tasks)
-                    or assignments.get(key) not in (None, '', lane)
+                if lane in MANUAL_LANES:
+                    eligible = assignments.get(key) == lane
+                else:
+                    eligible = (t['floor'] <= LANES.index(lane) + 1
+                                and assignments.get(key) in (None, '', lane))
+                if (not eligible or set(t['deps']).intersection(tasks)
                     or any(a['id'] == key or set(a['task']['edit']).intersection(t['read'] + t['edit'])
                            or set(t['edit']).intersection(a['task']['read']) for a in busy)):
                     continue

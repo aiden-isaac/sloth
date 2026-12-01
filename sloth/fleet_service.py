@@ -17,7 +17,7 @@ import time
 import urllib.request
 from urllib.parse import parse_qs
 
-from .fleet import Fleet, LANES, PLAN, import_checklist, run
+from .fleet import Fleet, LANES, ALL_LANES, MANUAL_LANES, PLAN, import_checklist, run
 
 
 def endpoint(cfg, route, body=None):
@@ -34,6 +34,9 @@ def detect(lane, cfg):
     if lane == 'subscription':
         run(['codex', 'login', 'status'], '/', timeout=8)
         return 'codex'
+    elif lane == 'kiro-cli':
+        run([cfg['bin'], *cfg.get('probe', ['--version'])], '/', timeout=8)
+        return cfg['bin']
     elif cfg['model'] in [m['id'] for m in endpoint(cfg, '/models')['data']]:
         return cfg['model']
 
@@ -114,6 +117,12 @@ def generate(fleet, lane, cfg, provider, a):
                 schema_args = ['--output-schema', str(schema)]
             run(['codex', 'exec', *schema_args, '--model', 'gpt-6.2-sol', '-c', 'model_reasoning_effort="high"',
                  '--ephemeral', '--skip-git-repo-check', '-s', 'read-only', '-o', str(out), '-'],
+                repo if inspect_repo and a['id'] != 'dispatch' else tmp, data=prompt, timeout=900)
+            answer = out.read_text()
+    elif lane == 'kiro-cli':
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / 'answer'
+            run([cfg['bin'], *cfg.get('args', []), str(out)],
                 repo if inspect_repo and a['id'] != 'dispatch' else tmp, data=prompt, timeout=900)
             answer = out.read_text()
     else:
@@ -231,7 +240,7 @@ def serve():
             form = '<form method="post"><input type="hidden" name="csrf" value="' + csrf + '">'
             with fleet.lock:
                 rows = []
-                for lane in LANES:
+                for lane in ALL_LANES:
                     a = fleet.active.get(lane)
                     status = [fleet.online.get(lane) or 'unavailable', fleet.controls.get(lane, 'enabled')]
                     if not fleet.available(lane):
@@ -287,7 +296,7 @@ def serve():
                                     + (fleet.assignments(repo).get(key) or 'automatic')) + form
                                     + f'<input type="hidden" name="project" value="{repo.name}">'
                                     + f'<input type="hidden" name="task" value="{key}"><select name="lane">'
-                                    + options(['automatic', *LANES[t['floor']-1:]]) + '</select> <button>Assign</button></form>')
+                                    + options(['automatic', *LANES[t['floor']-1:], *MANUAL_LANES]) + '</select> <button>Assign</button></form>')
                 choices = fleet.import_choices()
                 if choices:
                     rows.append('<h2>Import existing project</h2>' + form
@@ -349,7 +358,7 @@ def serve():
 
         external = ConnectorServer((tunnel['listen_ip'], 8879), Handler)
         threading.Thread(target=external.serve_forever, daemon=True).start()
-    for lane in LANES:
+    for lane in ALL_LANES:
         threading.Thread(target=monitor, args=(fleet, cfg.get(lane, {}), lane), daemon=True).start()
     server.serve_forever()
 
