@@ -4,8 +4,13 @@
 # Availability is a flag file in the coordinator's fleet home. This script writes it
 # over the existing SSH link (the same one sloth-fleet-link uses) so the laptop pushes
 # the signal without exposing any new network service. The coordinator reads the flag
-# while claiming new tasks: an unavailable lane is never dispatched new work, while any
-# in-flight task keeps running under the usual drain semantics.
+# while claiming new tasks: an unavailable lane is never dispatched new work.
+#
+# Turning the laptop OFF also queues a control request that sets the laptop lane to
+# `offline`, so the coordinator immediately and cleanly cancels any in-flight laptop
+# attempt (SIGKILL before any commit, no corruption) and releases the GPU, instead of
+# draining for 10+ minutes at ~2.8 tok/s. Turning it ON sets the lane back to `enabled`.
+# Both the flag and the lane control move together.
 #
 # Usage: sloth-laptop-available [on|off|toggle]   (default: toggle)
 #
@@ -14,16 +19,27 @@
 #   SLOTH_FLAG        flag path in the coordinator fleet home (default below)
 #   SLOTH_MODEL_UNIT  systemd --user model unit to follow     (default: sloth-laptop-model)
 #   SLOTH_MANAGE_UNIT 1 to start/stop the model unit, 0 to leave it alone (default: 1)
+#   SLOTH_APP_DIR     coordinator checkout for the control request (default below)
+#   SLOTH_HOME        coordinator SLOTH_FLEET_HOME                  (default below)
+#   SLOTH_CONTROL     1 to move the laptop lane control, 0 to skip  (default: 1)
 set -euo pipefail
 
 host="${SLOTH_HOST:-jarlaxle}"
 flag="${SLOTH_FLAG:-.local/share/sloth-fleet/laptop.available}"
 unit="${SLOTH_MODEL_UNIT:-sloth-laptop-model}"
 manage="${SLOTH_MANAGE_UNIT:-1}"
+app="${SLOTH_APP_DIR:-.local/share/sloth-fleet/app}"
+fleet_home="${SLOTH_HOME:-.local/share/sloth-fleet}"
+control="${SLOTH_CONTROL:-1}"
 
 remote() { ssh -o BatchMode=yes "$host" "$@"; }
 
 current() { remote "test -e ${flag} && echo on || echo off"; }
+
+lane_control() {
+  [ "$control" = 1 ] || return 0
+  remote "cd ${app} && SLOTH_FLEET_HOME=\"\$HOME/${fleet_home}\" python3 -m sloth.fleet_service control laptop $1"
+}
 
 action="${1:-toggle}"
 case "$action" in
@@ -35,8 +51,10 @@ esac
 if [ "$action" = on ]; then
   [ "$manage" = 1 ] && systemctl --user start "$unit"
   remote "mkdir -p \"\$(dirname ${flag})\" && touch ${flag}"
+  lane_control enabled
   notify="laptop available to fleet"
 else
+  lane_control offline
   remote "rm -f ${flag}"
   [ "$manage" = 1 ] && systemctl --user stop "$unit"
   notify="laptop withdrawn from fleet"

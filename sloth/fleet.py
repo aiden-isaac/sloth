@@ -21,8 +21,16 @@ def run(args, cwd, *, data=None, timeout=90, preserve=False):
 
 def write(path, data):
     tmp = path.with_suffix('.tmp')
-    tmp.write_text(json.dumps(data, indent=2))
+    with tmp.open('w') as stream:
+        json.dump(data, stream, indent=2)
+        stream.flush()
+        os.fsync(stream.fileno())
     tmp.replace(path)
+    descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
 
 
 CHANGE = Path('openspec/changes/initial-project')
@@ -237,6 +245,24 @@ class Fleet:
         if mode == 'offline':
             self.active.pop(lane, None)
 
+    def request_control(self, lane, mode):
+        # Out-of-process control request. The laptop availability toggle drops one of
+        # these over SSH so flipping availability off cleanly cancels the in-flight
+        # laptop attempt (lane offline) rather than only draining future claims; the
+        # running coordinator applies it on its next monitor tick via apply_requests.
+        if lane not in ALL_LANES or mode not in ('enabled', 'drain', 'offline'):
+            raise ValueError('Unknown lane or mode')
+        pending = self.home / 'control-requests'
+        pending.mkdir(exist_ok=True)
+        write(pending / lane, mode)
+
+    def apply_requests(self):
+        pending = self.home / 'control-requests'
+        for path in sorted(pending.glob('*')) if pending.exists() else []:
+            if path.name in ALL_LANES:
+                self.control(path.name, json.loads(path.read_text()))
+            path.unlink()
+
     def assignments(self, repo):
         path = repo / '.fleet-assignments.json'
         return json.loads(path.read_text()) if path.exists() else {}
@@ -258,6 +284,28 @@ class Fleet:
 
     def projects(self):
         return sorted(p for p in self.home.iterdir() if (p / 'BRIEF.md').is_file())
+
+    def gc_attempts(self):
+        # Reap stale .attempts/<token> worktrees left by interrupted/failed acceptance
+        # checks so a 24/7 run does not leak disk. Only worktrees git itself lists and
+        # that no active attempt references are removed, through git's own worktree
+        # machinery (remove + prune) so the repo metadata stays consistent; the live
+        # project repos are never touched. Called on coordinator startup when active is
+        # empty, so every leftover .attempts worktree qualifies.
+        attempts = self.home / '.attempts'
+        if not attempts.is_dir():
+            return
+        live = {str(attempts / a['token']) for a in self.active.values()}
+        for repo in self.projects():
+            entries = run(['git', 'worktree', 'list', '--porcelain'], repo).split('\n\n')
+            for entry in entries:
+                line = entry.splitlines()[0] if entry else ''
+                if not line.startswith('worktree '):
+                    continue
+                path = line[len('worktree '):]
+                if Path(path).parent == attempts and path not in live:
+                    run(['git', 'worktree', 'remove', '--force', path], repo)
+            run(['git', 'worktree', 'prune'], repo)
 
     def claim(self, lane):
         if (self.controls.get(lane, 'enabled') != 'enabled' or lane in self.active

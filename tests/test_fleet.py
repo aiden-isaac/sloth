@@ -102,19 +102,20 @@ class FleetTests(unittest.TestCase):
                 self.assertIsNone(f.claim('laptop'))
                 attempt = f.claim('kiro-cli')
                 self.assertEqual(attempt['id'], '1.1')
-                # Subprocess argv: capture argv and write the output file.
+                # Subprocess argv: prompt passed as the chat [INPUT] positional, answer
+                # captured from stdout (kiro-cli 2.37.0 has no exec subcommand / output file).
                 captured = {}
                 def kiro_run(args, cwd, **kw):
                     if args[0] == '/fake/kiro':
                         captured['args'] = args
-                        with open(args[-1], 'w') as fh:
-                            fh.write('{"files": {"a": "ok"}}')
-                        return ''
+                        return '{"files": {"a": "ok"}}'
                     return real(args, cwd, **kw)
-                cfg = {'bin': '/fake/kiro', 'args': ['exec', '--output']}
+                cfg = {'bin': '/fake/kiro', 'args': ['chat', '--trust-all-tools', '--no-interactive']}
                 with patch.object(fleet_service, 'run', kiro_run):
                     result = fleet_service.generate(f, 'kiro-cli', cfg, '/fake/kiro', attempt)
-                self.assertEqual(captured['args'][:3], ['/fake/kiro', 'exec', '--output'])
+                self.assertEqual(captured['args'][:4],
+                                 ['/fake/kiro', 'chat', '--trust-all-tools', '--no-interactive'])
+                self.assertTrue(captured['args'][-1].startswith('Implement the assigned task'))
                 self.assertEqual(result, {'files': {'a': 'ok'}})
                 # Acceptance parity: result flows through the same path, marking the checkbox.
                 f.finish('kiro-cli', attempt, result)
@@ -209,15 +210,17 @@ class FleetTests(unittest.TestCase):
             del f.active['laptop']
             self.assertIsNone(f.claim('laptop'))
 
-    def test_toggle_script_flips_persisted_flag(self):
+    def test_toggle_script_flips_flag_and_lane_control(self):
         script = Path(__file__).resolve().parents[1] / 'deploy' / 'sloth-laptop-available'
+        repo_root = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             bin_dir = root / 'bin'
             bin_dir.mkdir()
             home = root / 'fleet-home'
-            home.mkdir()
+            (home / 'projects').mkdir(parents=True)
             flag = home / 'laptop.available'
+            requests = home / 'projects' / 'control-requests'
             # Stub ssh so the remote commands run against a local fleet home, and stub
             # systemctl so the GPU unit management is observable without real units.
             calls = root / 'systemctl.log'
@@ -230,22 +233,89 @@ class FleetTests(unittest.TestCase):
             (bin_dir / 'notify-send').write_text('#!/usr/bin/env bash\nexit 0\n')
             for name in ('ssh', 'systemctl', 'notify-send'):
                 (bin_dir / name).chmod(0o755)
+            # The lane control request runs `python3 -m sloth.fleet_service control ...`
+            # from the repo checkout, writing into the stubbed fleet home.
             env = dict(os.environ, PATH=f'{bin_dir}:{os.environ["PATH"]}',
-                       SLOTH_HOST='stub', SLOTH_FLAG=str(flag))
+                       HOME=str(root), PYTHONPATH=str(repo_root),
+                       SLOTH_HOST='stub', SLOTH_FLAG=str(flag),
+                       SLOTH_APP_DIR=str(repo_root), SLOTH_HOME='fleet-home')
 
             def run_toggle(action):
                 return subprocess.run([str(script), action], env=env, capture_output=True,
                                       text=True, check=True)
 
             self.assertFalse(flag.exists())
+            # On: flag present and the lane control request is `enabled`.
             run_toggle('on')
             self.assertTrue(flag.exists())
+            self.assertEqual((requests / 'laptop').read_text(), '"enabled"')
+            # Off: flag removed and the lane control request flips to `offline` so the
+            # coordinator cancels the in-flight laptop attempt rather than draining.
             run_toggle('toggle')
             self.assertFalse(flag.exists())
+            self.assertEqual((requests / 'laptop').read_text(), '"offline"')
             run_toggle('toggle')
             self.assertTrue(flag.exists())
+            self.assertEqual((requests / 'laptop').read_text(), '"enabled"')
             run_toggle('off')
             self.assertFalse(flag.exists())
+            self.assertEqual((requests / 'laptop').read_text(), '"offline"')
             log = calls.read_text()
             self.assertIn('start sloth-laptop-model', log)
             self.assertIn('stop sloth-laptop-model', log)
+
+    def test_apply_requests_sets_lane_offline_and_enabled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            f = fleet.Fleet(tmp)
+            attempt = {'project': 'demo', 'id': '1.1'}
+            f.active['laptop'] = attempt
+            # Availability-off queues an offline request; applying it pops the in-flight
+            # attempt (so leased_generation supersedes and SIGKILLs it) and persists the mode.
+            f.request_control('laptop', 'offline')
+            f.apply_requests()
+            self.assertNotIn('laptop', f.active)
+            self.assertEqual(f.controls['laptop'], 'offline')
+            self.assertEqual(fleet.Fleet(tmp).controls['laptop'], 'offline')
+            # The request file is consumed, and availability-on restores `enabled`.
+            self.assertFalse((f.home / 'control-requests' / 'laptop').exists())
+            f.request_control('laptop', 'enabled')
+            f.apply_requests()
+            self.assertEqual(f.controls['laptop'], 'enabled')
+            with self.assertRaises(ValueError):
+                f.request_control('laptop', 'bogus')
+
+    def test_write_is_atomic_and_fsynced(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'controls.json'
+            synced = []
+            real_fsync = os.fsync
+            with patch.object(fleet.os, 'fsync', lambda fd: (synced.append(fd), real_fsync(fd))[1]):
+                fleet.write(path, {'laptop': 'offline'})
+            # Content is written correctly, the temp file is gone, and both the file and
+            # its containing directory were fsynced for durability across a hard sleep.
+            self.assertEqual(path.read_text(), '{\n  "laptop": "offline"\n}')
+            self.assertFalse(path.with_suffix('.tmp').exists())
+            self.assertEqual(len(synced), 2)
+
+    def test_startup_gc_reaps_orphaned_attempt_worktrees(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            f = fleet.Fleet(tmp)
+            f.create('demo', 'demo')
+            repo = f.repo('demo')
+            base = fleet.run(['git', 'rev-parse', 'HEAD'], repo)
+            attempts = f.home / '.attempts'
+            attempts.mkdir()
+            orphan = attempts / 'orphan'
+            live = attempts / 'live'
+            fleet.run(['git', 'worktree', 'add', '--detach', str(orphan), base], repo)
+            fleet.run(['git', 'worktree', 'add', '--detach', str(live), base], repo)
+            # One attempt is still referenced as active; the other is orphaned.
+            f.active['jarlaxle'] = {'token': 'live'}
+            f.gc_attempts()
+            self.assertFalse(orphan.exists())
+            self.assertTrue(live.exists())
+            # The live project repo is untouched and git metadata stays consistent.
+            self.assertEqual(fleet.run(['git', 'rev-parse', 'HEAD'], repo), base)
+            worktrees = fleet.run(['git', 'worktree', 'list', '--porcelain'], repo)
+            self.assertIn(str(live), worktrees)
+            self.assertNotIn(str(orphan), worktrees)

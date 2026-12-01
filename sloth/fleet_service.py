@@ -120,11 +120,16 @@ def generate(fleet, lane, cfg, provider, a):
                 repo if inspect_repo and a['id'] != 'dispatch' else tmp, data=prompt, timeout=900)
             answer = out.read_text()
     elif lane == 'kiro-cli':
-        with tempfile.TemporaryDirectory() as tmp:
-            out = Path(tmp) / 'answer'
-            run([cfg['bin'], *cfg.get('args', []), str(out)],
-                repo if inspect_repo and a['id'] != 'dispatch' else tmp, data=prompt, timeout=900)
-            answer = out.read_text()
+        # STAGED, NOT ENABLED. This branch only runs when a task is manually routed to
+        # kiro-cli, which the owner is deliberately not doing yet (no credit spend). The
+        # argv below matches kiro-cli 2.37.0 (`chat --trust-all-tools --no-interactive
+        # <prompt>` with the response on stdout); there is no `exec` subcommand and no
+        # output-file flag. Before enabling the lane, confirm the live binary behaviour
+        # and consider `--output-format stream-json` for machine-parseable events. See
+        # docs/fleet.md and .agents/tasks/kiro-cli-detect-and-fleet-safe-tasks.md.
+        answer = run([cfg['bin'], *cfg.get('args', []), prompt],
+                     repo if inspect_repo and a['id'] != 'dispatch' else '/',
+                     preserve=True, timeout=900)
     else:
         body = dict(model=provider, messages=[dict(role='user', content=prompt + '\n/no_think')],
                     stream=False, chat_template_kwargs={'enable_thinking': False})
@@ -195,6 +200,8 @@ def monitor(fleet, cfg, lane):
                     fleet.active.pop(lane)
     while True:
         try:
+            with fleet.lock:
+                fleet.apply_requests()
             provider = detect(lane, cfg)
             with fleet.lock:
                 if retry.get(provider, 0) > time.monotonic():
@@ -223,6 +230,7 @@ def serve():
     lock = (home / 'service.lock').open('a')
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     fleet = Fleet(home / 'projects')
+    fleet.gc_attempts()
     csrf = secrets.token_urlsafe(32)
     auth = 'Basic ' + base64.b64encode(('sloth:' + (home / 'password').read_text().strip()).encode()).decode()
     def options(values):
@@ -367,5 +375,11 @@ if __name__ == '__main__':
     if sys.argv[1:] == ['generate']:
         home, lane, cfg, provider, attempt = json.load(sys.stdin)
         print(json.dumps(generate(Fleet(home), lane, cfg, provider, attempt)))
+    elif sys.argv[1:2] == ['control']:
+        # Queue an out-of-process lane control request for the running coordinator
+        # (used by deploy/sloth-laptop-available to flip the laptop lane offline/enabled
+        # alongside the availability flag). The service applies it on its next tick.
+        home = Path(os.environ['SLOTH_FLEET_HOME']).expanduser()
+        Fleet(home / 'projects').request_control(sys.argv[2], sys.argv[3])
     else:
         serve()
