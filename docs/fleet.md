@@ -19,7 +19,7 @@ Turning availability **off** is an immediate clean cancel, not a 10-minute drain
 The laptop pushes these over the existing SSH link rather than exposing a new service: `deploy/sloth-laptop-available` runs `ssh jarlaxle` to create or remove the flag in the coordinator fleet home and to run `python3 -m sloth.fleet_service control laptop <mode>` for the lane control, reusing the same connection as `sloth-fleet-link`. Toggling **on** also starts the model unit and toggling **off** stops it to release the GPU; set `SLOTH_MANAGE_UNIT=0` to leave the unit alone, or override `SLOTH_HOST`, `SLOTH_FLAG`, `SLOTH_MODEL_UNIT`, `SLOTH_APP_DIR` and `SLOTH_HOME` as needed. Install the script on the laptop (for example `install -m755 deploy/sloth-laptop-available ~/.local/bin/`) and bind a Hyprland key to flip it:
 
 ```
-bind = SUPER SHIFT, S, exec, ~/.local/bin/sloth-laptop-available toggle
+bind = SUPER SHIFT, A, exec, ~/.local/bin/sloth-laptop-available toggle
 ```
 
 Use `sloth-laptop-available on` or `off` for an explicit state. A desktop notification and stdout line report the resulting state.
