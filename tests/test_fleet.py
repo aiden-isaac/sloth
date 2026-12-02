@@ -64,11 +64,7 @@ class FleetTests(unittest.TestCase):
             tasks = [dict(title='Make ' + s, floor=level, deps=deps, read=[], edit=[s],
                           check=['true']) for s, level, deps in
                      [('a', 1, []), ('b', 2, []), ('c', 3, []), ('d', 3, ['1.1'])]]
-            real = fleet.run
-            def command(args, cwd, **kw):
-                if args[0] not in ('openspec', 'podman'):
-                    return real(args, cwd, **kw)
-            with patch.object(fleet, 'run', command), patch.dict('os.environ', SLOTH_CHECK_IMAGE='test'):
+            with stubbed():
                 f.finish('subscription', planner, dict(tasks=tasks, spec='spec', proposal='p', design='d'))
                 del f.active['subscription']
                 self.assertTrue(all(f.claim(lane) is None for lane in fleet.LANES))
@@ -100,7 +96,7 @@ class FleetTests(unittest.TestCase):
                 del f.active['subscription']
                 next_task = f.claim('subscription')
                 self.assertEqual(next_task['id'], '1.4')
-                self.assertEqual(real(['git', 'show', next_task['base'] + ':a'], repo), 'fresh')
+                self.assertEqual(fleet.run(['git', 'show', next_task['base'] + ':a'], repo), 'fresh')
                 self.assertEqual(fleet.Fleet(tmp).controls['laptop'], 'offline')
 
     def test_kiro_cli_probe_manual_route_and_acceptance(self):
@@ -125,11 +121,7 @@ class FleetTests(unittest.TestCase):
             f.approve(repo, *f.review(repo)[:2])
             planner = f.claim('subscription')
             tasks = [dict(title='Make a', floor=1, deps=[], read=[], edit=['a'], check=['true'])]
-            real = fleet.run
-            def command(args, cwd, **kw):
-                if args[0] not in ('openspec', 'podman'):
-                    return real(args, cwd, **kw)
-            with patch.object(fleet, 'run', command), patch.dict('os.environ', SLOTH_CHECK_IMAGE='test'):
+            with stubbed():
                 f.finish('subscription', planner, dict(tasks=tasks, spec='spec', proposal='p', design='d'))
                 del f.active['subscription']
                 f.approve(repo, *f.review(repo)[:2])
@@ -638,7 +630,7 @@ class FleetTests(unittest.TestCase):
         cwds = []
         real = fleet_service.run
         def service_run(args, cwd, **kw):
-            return json.dumps({'template': 'stub'}) if args[0] == 'openspec' else real(args, cwd, **kw)
+            return json.dumps({'template': 'stub'}) if args[0] == fleet.OPENSPEC else real(args, cwd, **kw)
         def provider(args, cwd, **kw):
             cwds.append(str(cwd))
             if '-o' in args:
@@ -760,6 +752,12 @@ class FleetTests(unittest.TestCase):
             def wanderer(args, cwd, **kw):
                 (Path(cwd) / 'b').write_text('in scope')
                 (Path(cwd) / 'elsewhere.py').write_text('out of scope')
+                # A trusted-tools agent can run git however firmly the prompt forbids it,
+                # so it commits its own work here: the scope check has to compare against
+                # the attempt's immutable base, because against the worktree's HEAD this
+                # reads as an empty diff and the rebase would replay it unexamined.
+                fleet.run(['git', 'add', '-A'], cwd)
+                fleet.run(['git', 'commit', '-m', 'Agent commit'], cwd)
                 return '', '', 0
             with patch.object(fleet_service, 'provider_run', wanderer):
                 result = fleet_service.generate(f, 'subscription', {}, 'gpt-6.2-sol', stray)

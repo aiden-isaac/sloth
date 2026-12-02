@@ -427,15 +427,20 @@ class Fleet:
                 else:
                     path.unlink()
 
-    def scope_diff(self, wt, task):
+    def scope_diff(self, wt, task, base):
         # The diff is what integrates, so the diff is what has to stay inside the task's
         # declared edit scope: an agent writes the bytes itself and a returned files dict
         # can name a path the harness then creates, and both must be checked the same way.
         # A stray edit raises, which makes it an ordinary task-attributable failure for the
         # attempt cap rather than something that merges because nobody looked.
+        # The comparison is against the attempt's immutable base rather than the
+        # worktree's current HEAD, because a trusted-tools agent can move HEAD. The
+        # prompt forbids git, but `--trust-all-tools` and `workspace-write` both allow it,
+        # and against HEAD an agent that committed its own work would show an empty diff
+        # and have whatever it wrote replayed by the rebase below unexamined.
         self.clean_scratch(wt)
         run(['git', 'add', '-A'], wt)
-        listing = run(['git', 'diff', '--cached', '--name-only', '--no-renames', '-z', 'HEAD'],
+        listing = run(['git', 'diff', '--cached', '--name-only', '--no-renames', '-z', base],
                       wt, preserve=True)
         changed = {name for name in listing.split('\0') if name}
         stray = sorted(changed - set(task['edit']))
@@ -595,7 +600,7 @@ class Fleet:
             # An agentic attempt wrote into this worktree itself and an oracle attempt's
             # returned files were just written into it, so from here on both are the same
             # diff and are held to the same declared scope.
-            self.scope_diff(wt, a['task'])
+            self.scope_diff(wt, a['task'], a['base'])
             if run(['git', 'status', '--porcelain'], wt):
                 self.commit(wt, 'Implement ' + a['id'])
         while True:
