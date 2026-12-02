@@ -1,6 +1,7 @@
 import contextlib
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import time
@@ -342,6 +343,7 @@ class FleetTests(unittest.TestCase):
             self.assertEqual(len(synced), 2)
 
     def test_startup_gc_reaps_orphaned_attempt_worktrees(self):
+        from sloth import fleet_service
         with tempfile.TemporaryDirectory() as tmp:
             f = fleet.Fleet(tmp)
             f.create('demo', 'demo')
@@ -353,16 +355,30 @@ class FleetTests(unittest.TestCase):
             live = attempts / 'live'
             fleet.run(['git', 'worktree', 'add', '--detach', str(orphan), base], repo)
             fleet.run(['git', 'worktree', 'add', '--detach', str(live), base], repo)
+            # A second project whose worktree metadata git cannot read at all, sorting
+            # before the healthy one so the sweep has to survive it to reach the orphan.
+            broken = f.repo('broken')
+            f.create('broken', 'broken')
+            shutil.rmtree(broken / '.git')
+            (broken / '.git').write_text('gitdir: /nonexistent\n')
             # One attempt is still referenced as active; the other is orphaned.
             f.active['jarlaxle'] = {'token': 'live'}
             f.gc_attempts()
             self.assertFalse(orphan.exists())
             self.assertTrue(live.exists())
+            self.assertIn('broken', f.gc_errors)
             # The live project repo is untouched and git metadata stays consistent.
             self.assertEqual(fleet.run(['git', 'rev-parse', 'HEAD'], repo), base)
             worktrees = fleet.run(['git', 'worktree', 'list', '--porcelain'], repo)
             self.assertIn(str(live), worktrees)
             self.assertNotIn(str(orphan), worktrees)
+            # A sweep that fails outright is recorded rather than raised, so a broken
+            # fleet home cannot keep serve() from starting.
+            def unreadable(*a, **kw):
+                raise OSError('worktree metadata unreadable')
+            with patch.object(f, 'gc_attempts', unreadable):
+                fleet_service.sweep_attempts(f)
+            self.assertIn('worktree metadata unreadable', f.gc_errors['sweep'])
 
     def test_attempt_ledger_caps_failures_and_survives_restart(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -596,3 +612,62 @@ class FleetTests(unittest.TestCase):
         config = Path(__file__).resolve().parents[1] / 'deploy' / 'fleet-jarlaxle.json'
         self.assertEqual(json.loads(config.read_text())['kiro-cli']['args'][-2:],
                          ['--output-format', 'stream-json'])
+
+    def test_per_project_check_image_reaches_podman_and_the_prompts(self):
+        from sloth import fleet_service
+        image = 'localhost/sloth-check-deckai:latest'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fleet.write(root / 'config.json', {'projects': {'demo': {'check_image': image}}})
+            f = fleet.Fleet(root / 'projects')
+            planned(f, [dict(title='Make a', floor=1, deps=[], read=[], edit=['a'],
+                             check=['python3', '-B', '-m', 'pytest'])])
+            with patch.dict('os.environ', SLOTH_CHECK_IMAGE='global'):
+                # The configured image wins for the project that declares one; a project
+                # without an entry still falls back to the global default.
+                self.assertEqual(f.check_image('demo'), image)
+                self.assertEqual(f.check_image('other'), 'global')
+                attempt = f.claim('laptop')
+                captured = []
+                real = fleet.run
+                def checked(args, cwd, **kw):
+                    if args[0] != 'podman':
+                        return real(args, cwd, **kw)
+                    captured.append(args)
+                with patch.object(fleet, 'run', checked):
+                    f.finish('laptop', attempt, {'files': {'a': 'ok'}})
+            self.assertEqual(captured[0][-4:], ['python3', '-B', '-m', 'pytest'])
+            self.assertEqual(captured[0][-5], image)
+            self.assertNotIn('global', captured[0])
+        # A planner that cannot see the image invents checks the container cannot run, so
+        # both prompts that invent `check` argv name it and state the confinement.
+        planner = fleet.plan_prompt(image)
+        self.assertIn(image, planner)
+        for phrase in ('no network access', 'read-only'):
+            self.assertIn(phrase, planner)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / 'imports/demo'
+            change = source / 'openspec/changes/active'
+            change.mkdir(parents=True)
+            (change / 'tasks.md').write_text('- [ ] 1.1 Routine work')
+            fleet.run(['git', 'init', '-b', 'main'], source)
+            fleet.run(['git', 'add', '.'], source)
+            fleet.run(['git', '-c', 'user.name=Test', '-c', 'user.email=test@localhost',
+                      'commit', '-m', 'Work'], source)
+            fleet.write(root / 'config.json', {'projects': {'demo': {'check_image': image}}})
+            f = fleet.Fleet(root / 'projects')
+            f.import_project('demo/active')
+            f.online['subscription'] = True
+            attempt = f.claim('subscription')
+            self.assertEqual(attempt['id'], 'dispatch')
+            captured = {}
+            def codex_run(args, cwd, **kw):
+                captured['prompt'] = kw['data']
+                Path(args[args.index('-o') + 1]).write_text('{"tasks": []}')
+                return '', '', 0
+            with patch.object(fleet_service, 'provider_run', codex_run):
+                fleet_service.generate(f, 'subscription', {}, 'gpt-6.2-sol', attempt)
+            self.assertIn(image, captured['prompt'])
+            for phrase in ('no network access', 'read-only'):
+                self.assertIn(phrase, captured['prompt'])

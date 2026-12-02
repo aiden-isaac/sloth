@@ -17,8 +17,8 @@ import time
 import urllib.request
 from urllib.parse import parse_qs
 
-from .fleet import (ATTEMPT_CAP, Fleet, LANES, ALL_LANES, MANUAL_LANES, PLAN, Superseded,
-                    import_checklist, run)
+from .fleet import (ATTEMPT_CAP, Fleet, LANES, ALL_LANES, MANUAL_LANES, Superseded,
+                    import_checklist, plan_prompt, run)
 
 
 def endpoint(cfg, route, body=None):
@@ -102,6 +102,7 @@ def generate(fleet, lane, cfg, provider, a):
     brief = (repo / 'BRIEF.md').read_text()
     checklist = import_checklist(repo)
     if a['id'] == 'dispatch':
+        image = fleet.check_image(a['project'])
         names = run(['git', 'ls-files'], repo).splitlines()
         evidence = {}
         for name in names:
@@ -114,8 +115,10 @@ def generate(fleet, lane, cfg, provider, a):
                   'in dependency order, exactly once per unchecked original id, skipping checked IDs. '
                   'Each object has id, floor (1 laptop routine, 2 homelab intermediate, 3 frontier), '
                   'deps (earlier unchecked IDs only), edit and read (relative non-hidden text file '
-                  'paths outside openspec), check (nonempty command argv for a read-only offline '
-                  'Ubuntu container), evidence (cite files indicating existing work or missing '
+                  'paths outside openspec), check (nonempty command argv that runs unchanged inside '
+                  'the container image ' + image + ', with no network access and the project mounted '
+                  'read-only, so use only commands and runtimes that image already provides and '
+                  'never install anything), evidence (cite files indicating existing work or missing '
                   'verification). Use empty edit for verification-only work. Preserve scope and '
                   'parallelize independent tasks. Flag unmet runtime prerequisites honestly. '
                   'Use only the supplied snapshot, do not invoke tools. Answer concisely. Full checklist:\n' + checklist.read_text()
@@ -133,7 +136,8 @@ def generate(fleet, lane, cfg, provider, a):
                 guide = json.loads(run(['openspec', 'instructions', kind, '--change',
                                         'initial-project', '--json'], tmp))
                 templates[kind] = guide['template']
-        prompt = (PLAN + ' If a material decision needs the owner, return {"question":"..."} instead.'
+        prompt = (plan_prompt(fleet.check_image(a['project']))
+                  + ' If a material decision needs the owner, return {"question":"..."} instead.'
                   + '\nOpenSpec templates:\n' + json.dumps(templates) + '\nProject brief:\n' + brief
                   + '\nReviewed exploration:\n' + (repo / 'EXPLORATION.md').read_text())
     else:
@@ -384,13 +388,32 @@ def monitor(fleet, cfg, lane):
         time.sleep(10)
 
 
+def sweep_attempts(fleet):
+    # The sweep is the only thing that reclaims a failed check's worktree, so it runs on a
+    # timer as well as at startup; and no project repo may keep the service from starting,
+    # so a sweep that still fails is recorded for the owner rather than raised.
+    try:
+        with fleet.lock:
+            fleet.gc_attempts()
+    except Exception as exc:
+        fleet.gc_errors['sweep'] = str(exc)[-500:]
+
+
+def gc_loop(fleet, interval):
+    while True:
+        time.sleep(interval)
+        sweep_attempts(fleet)
+
+
 def serve():
     home = Path(os.environ['SLOTH_FLEET_HOME']).expanduser()
     cfg = json.loads((home / 'config.json').read_text())
     lock = (home / 'service.lock').open('a')
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     fleet = Fleet(home / 'projects')
-    fleet.gc_attempts()
+    sweep_attempts(fleet)
+    threading.Thread(target=gc_loop, daemon=True,
+                     args=(fleet, cfg.get('gc_interval', 3600))).start()
     csrf = secrets.token_urlsafe(32)
     auth = 'Basic ' + base64.b64encode(('sloth:' + (home / 'password').read_text().strip()).encode()).decode()
     def options(values):

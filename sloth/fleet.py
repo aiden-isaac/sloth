@@ -47,9 +47,15 @@ OpenSpec change named initial-project. Return JSON only with fields proposal, de
 with WHEN/THEN), and tasks (array in topological order). Each task has title, floor (1 local
 routine, 2 homelab intermediate, 3 subscription advanced), deps (earlier task IDs like 1.1),
 edit (nonempty array of relative text file paths), read (array of input paths), check (argv for
-a meaningful behavioral acceptance test in an isolated Ubuntu container). Task IDs follow
+a meaningful behavioral acceptance test). Every check runs unchanged inside the container
+image {image}, with no network access and the project mounted read-only, so use only
+commands and runtimes that image already provides and never install anything. Task IDs follow
 array order 1.1, 1.2 etc. Declare all needed inputs and parallelize independent edits.
 Put objective checks in the plan, anticipate files created by predecessors."""
+
+
+def plan_prompt(image):
+    return PLAN.format(image=image)
 
 
 def import_checklist(repo):
@@ -111,6 +117,7 @@ class Fleet:
         self.feedback = {}
         self.cancelled = {}
         self.lane_state = {}
+        self.gc_errors = {}
 
     def available(self, lane):
         flag = GATED.get(lane)
@@ -296,6 +303,18 @@ class Fleet:
     def projects(self):
         return sorted(p for p in self.home.iterdir() if (p / 'BRIEF.md').is_file())
 
+    def check_image(self, project):
+        # Projects do not share a toolchain, so one global image can never run both a
+        # Python suite and a JVM build. The per-project image lives in the operator's
+        # service config, the sibling of this projects directory, which both the
+        # coordinator and the `generate` child read from their own Fleet(home).
+        config = self.home.parent / 'config.json'
+        if config.exists():
+            entry = json.loads(config.read_text()).get('projects', {}).get(project, {})
+            if entry.get('check_image'):
+                return entry['check_image']
+        return os.environ['SLOTH_CHECK_IMAGE']
+
     def attempt_state(self, repo):
         path = repo / '.fleet-attempts.json'
         return json.loads(path.read_text()) if path.exists() else {}
@@ -364,22 +383,28 @@ class Fleet:
         # checks so a 24/7 run does not leak disk. Only worktrees git itself lists and
         # that no active attempt references are removed, through git's own worktree
         # machinery (remove + prune) so the repo metadata stays consistent; the live
-        # project repos are never touched. Called on coordinator startup when active is
-        # empty, so every leftover .attempts worktree qualifies.
+        # project repos are never touched. Runs on startup and then on a timer, so a
+        # worktree kept for inspection survives only until the next sweep. A repo whose
+        # worktree metadata git cannot read is recorded and skipped: one broken project
+        # must not abort the sweep for the others, nor keep the service from starting.
         attempts = self.home / '.attempts'
         if not attempts.is_dir():
             return
         live = {str(attempts / a['token']) for a in self.active.values()}
         for repo in self.projects():
-            entries = run(['git', 'worktree', 'list', '--porcelain'], repo).split('\n\n')
-            for entry in entries:
-                line = entry.splitlines()[0] if entry else ''
-                if not line.startswith('worktree '):
-                    continue
-                path = line[len('worktree '):]
-                if Path(path).parent == attempts and path not in live:
-                    run(['git', 'worktree', 'remove', '--force', path], repo)
-            run(['git', 'worktree', 'prune'], repo)
+            try:
+                entries = run(['git', 'worktree', 'list', '--porcelain'], repo).split('\n\n')
+                for entry in entries:
+                    line = entry.splitlines()[0] if entry else ''
+                    if not line.startswith('worktree '):
+                        continue
+                    path = line[len('worktree '):]
+                    if Path(path).parent == attempts and path not in live:
+                        run(['git', 'worktree', 'remove', '--force', path], repo)
+                run(['git', 'worktree', 'prune'], repo)
+                self.gc_errors.pop(repo.name, None)
+            except (ValueError, OSError) as exc:
+                self.gc_errors[repo.name] = str(exc)[-500:]
 
     def claim(self, lane):
         if (self.controls.get(lane, 'enabled') != 'enabled' or lane in self.active
@@ -511,7 +536,7 @@ class Fleet:
                 run(['podman', 'run', '--rm', '--network=none', '--cap-drop=all',
                      '--security-opt=no-new-privileges', '--memory=512m', '--pids-limit=128', '--timeout=120',
                      '-v', str(wt) + ':/project:ro', '-w', '/project',
-                     os.environ['SLOTH_CHECK_IMAGE'], *a['task']['check']], wt, timeout=120)
+                     self.check_image(a['project']), *a['task']['check']], wt, timeout=120)
             with self.lock:
                 self.check_attempt(repo, lane, a)
                 if run(['git', 'rev-parse', 'HEAD'], repo) != head:
