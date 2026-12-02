@@ -13,7 +13,6 @@
   "laptop_model_unverified": "The laptop model id is the basename of the -m shard in deploy/sloth-laptop-model.service, derived from BigMoeOnEdge source (basename(model_path) is what /v1/models advertises) and UNVERIFIED against a running server. Confirm with `curl http://127.0.0.1:11434/v1/models` on the laptop before trusting the lane; until then a mismatch simply reports the lane offline. The url stays on 127.0.0.1:18879 because jarlaxle probes its own loopback, reverse-forwarded to the laptop's 11434.",
   "kiro-cli": {"bin": "/home/aiden/.local/bin/kiro-cli", "args": ["chat", "--trust-all-tools", "--no-interactive", "--output-format", "stream-json"], "probe": ["whoami"]},
   "gc_interval": 3600,
-  "projects": {
-    "deckai": {"check_image": "localhost/sloth-check-deckai:latest"}
-  }
+  "projects": {},
+  "projects_check_image_note": "Per-project acceptance-check images go here as \"<slug>\": {\"check_image\": \"localhost/sloth-check-<slug>:latest\"}. The block is empty because no such image has been built yet, and naming one that does not exist on the coordinator is worse than naming none: every acceptance check then fails, classifies as a transient provider failure, consumes an attempt and quarantines the task after three. Build the image and confirm it with `podman image exists <name>` on jarlaxle before adding an entry - docs/fleet.md, Acceptance check images. A project without an entry uses SLOTH_CHECK_IMAGE from deploy/sloth-fleet.service."
 }

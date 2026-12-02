@@ -101,14 +101,21 @@ class FleetTests(unittest.TestCase):
 
     def test_kiro_cli_probe_manual_route_and_acceptance(self):
         from sloth import fleet_service
-        # Discovery/probe: present binary returns its path; absent binary raises.
-        with patch.object(fleet_service, 'run', lambda *a, **k: ''):
-            self.assertEqual(fleet_service.detect('kiro-cli', {'bin': '/fake/kiro'}), '/fake/kiro')
+        # Discovery/probe: present binary returns its path; absent binary raises. The
+        # probe runs in the coordinator's projects directory, never at the filesystem root.
+        probed = {}
+        def present(args, cwd, **kw):
+            probed['cwd'] = str(cwd)
+            return ''
+        with patch.object(fleet_service, 'run', present):
+            self.assertEqual(fleet_service.detect('kiro-cli', {'bin': '/fake/kiro'}, '/srv/projects'),
+                             '/fake/kiro')
+        self.assertEqual(probed['cwd'], '/srv/projects')
         def absent(*a, **k):
             raise ValueError('not found')
         with patch.object(fleet_service, 'run', absent):
             with self.assertRaises(ValueError):
-                fleet_service.detect('kiro-cli', {'bin': '/fake/kiro'})
+                fleet_service.detect('kiro-cli', {'bin': '/fake/kiro'}, '/srv/projects')
 
         with tempfile.TemporaryDirectory() as tmp:
             f = fleet.Fleet(tmp)
@@ -777,6 +784,61 @@ class FleetTests(unittest.TestCase):
             self.assertNotIn('elsewhere.py', tracked)
             self.assertNotIn('b', tracked.splitlines())
 
+    def test_agentic_attempt_without_a_diff_fails_instead_of_ticking_the_box(self):
+        from sloth import fleet_service
+        # A frontier lane reports only that it ran, so an exit-zero run that wrote nothing
+        # would otherwise reach the acceptance check with an unchanged tree, and a check
+        # that passes there ticks the checkbox and releases the dependents with no work.
+        def idle(args, cwd, **kw):
+            return '', '', 0
+        with tempfile.TemporaryDirectory() as tmp:
+            f = fleet.Fleet(tmp)
+            repo = planned(f, [dict(title='Make a', floor=3, deps=[], read=[], edit=['a'],
+                                    check=['true'])])
+            attempt = f.claim('subscription')
+            with patch.object(fleet_service, 'provider_run', idle):
+                result = fleet_service.generate(f, 'subscription', {}, 'gpt-6.2-sol', attempt)
+            self.assertEqual(result, {'edited': True})
+            with stubbed(), patch.object(fleet_service, 'leased_generation', lambda *a, **kw: result):
+                fleet_service.attempt_worker(f, 'subscription', {}, 'gpt-6.2-sol', attempt)
+            entry = f.attempt_state(repo)['1.1']
+            self.assertEqual(entry['count'], 1)
+            self.assertIn('wrote nothing in the declared edit scope', entry['reason'])
+            self.assertNotIn('- [x] 1.1', (repo / fleet.CHANGE / 'tasks.md').read_text())
+            log = fleet.run(['git', 'log', '--oneline'], repo)
+            self.assertNotIn('Accept 1.1', log)
+            self.assertNotIn('Implement 1.1', log)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Verification-only work from an imported checklist declares no edit paths, so
+            # an empty diff is the expected result there and still accepts.
+            root = Path(tmp)
+            source = root / 'imports/demo'
+            change = source / 'openspec/changes/active'
+            change.mkdir(parents=True)
+            (change / 'tasks.md').write_text('- [ ] 7.2 Verify the existing work')
+            fleet.run(['git', 'init', '-b', 'main'], source)
+            fleet.run(['git', 'add', '.'], source)
+            fleet.run(['git', '-c', 'user.name=Test', '-c', 'user.email=test@localhost',
+                      'commit', '-m', 'Work'], source)
+            f = fleet.Fleet(root / 'projects')
+            f.import_project('demo/active')
+            repo = f.repo('demo')
+            f.online['subscription'] = True
+            dispatch = f.claim('subscription')
+            f.finish('subscription', dispatch, {'tasks': [
+                dict(id='7.2', floor=3, deps=[], read=[], edit=[], check=['true'],
+                     evidence='Inspect tests')]})
+            del f.active['subscription']
+            f.approve(repo, *f.review(repo)[:2])
+            work = f.claim('subscription')
+            with patch.object(fleet_service, 'provider_run', idle):
+                result = fleet_service.generate(f, 'subscription', {}, 'gpt-6.2-sol', work)
+            with stubbed():
+                f.finish('subscription', work, result)
+            self.assertIn('- [x] 7.2', fleet.import_checklist(repo).read_text())
+            self.assertEqual(f.attempt_state(repo), {})
+
     def test_per_project_check_image_reaches_podman_and_the_prompts(self):
         from sloth import fleet_service
         image = 'localhost/sloth-check-deckai:latest'
@@ -865,8 +927,9 @@ class FleetTests(unittest.TestCase):
     def test_openspec_binary_is_configurable(self):
         from sloth import fleet_service
         binary = '/opt/openspec/bin/openspec'
-        # The unit's non-interactive PATH need not contain ~/.local/bin, which would break
-        # the whole planning path, so the binary comes from the environment.
+        # The whole planning path shells out to OpenSpec, so a host that installed it
+        # outside the coordinator's PATH, or that carries more than one version, can name
+        # the binary through the environment.
         probe = subprocess.run([sys.executable, '-c', 'import sloth.fleet; print(sloth.fleet.OPENSPEC)'],
                                cwd=Path(__file__).resolve().parent.parent, text=True,
                                capture_output=True, env={**os.environ, 'SLOTH_OPENSPEC': binary})

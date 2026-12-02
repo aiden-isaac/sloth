@@ -35,9 +35,10 @@ def write(path, data):
 
 
 CHANGE = Path('openspec/changes/initial-project')
-# The coordinator unit runs with a non-interactive PATH that need not contain the
-# directory OpenSpec was installed into, and the whole planning path dies without it, so
-# the binary can be named absolutely.
+# The whole planning path shells out to OpenSpec - `openspec new change` and `openspec
+# instructions` to build the plan prompt, `openspec validate --strict` to accept the
+# generated change - so the binary is nameable, for a host that installed it somewhere the
+# coordinator's PATH does not reach or that keeps more than one version.
 OPENSPEC = os.environ.get('SLOTH_OPENSPEC', 'openspec')
 LANES = ('laptop', 'jarlaxle', 'subscription')
 # Lanes gated on an explicit availability signal the owner pushes into the fleet home.
@@ -600,7 +601,16 @@ class Fleet:
             # An agentic attempt wrote into this worktree itself and an oracle attempt's
             # returned files were just written into it, so from here on both are the same
             # diff and are held to the same declared scope.
-            self.scope_diff(wt, a['task'], a['base'])
+            changed = self.scope_diff(wt, a['task'], a['base'])
+            # An agentic lane reports only that it ran, so an empty diff is the one thing
+            # that proves it wrote nothing: without this the acceptance check would run
+            # against the unchanged rebased tree, and a check that passes there - a weak
+            # planner-invented check, or work a predecessor already landed - would tick
+            # the checkbox and release the dependents with nothing written. A task that
+            # declares no edit paths is verification-only work from an imported
+            # checklist, where an empty diff is the expected result.
+            if result.get('edited') and a['task']['edit'] and not changed:
+                raise ValueError('Model wrote nothing in the declared edit scope')
             if run(['git', 'status', '--porcelain'], wt):
                 self.commit(wt, 'Implement ' + a['id'])
         while True:

@@ -31,12 +31,15 @@ def endpoint(cfg, route, body=None):
         return json.loads(r.read(4 * 1024 * 1024))
 
 
-def detect(lane, cfg):
+def detect(lane, cfg, cwd):
+    # The probes carry no prompt and read nothing, but no provider process gets the
+    # filesystem root as its working directory either, so they run in the projects
+    # directory the coordinator owns.
     if lane == 'subscription':
-        run(['codex', 'login', 'status'], '/', timeout=8)
+        run(['codex', 'login', 'status'], cwd, timeout=8)
         return 'codex'
     elif lane == 'kiro-cli':
-        run([cfg['bin'], *cfg.get('probe', ['--version'])], '/', timeout=8)
+        run([cfg['bin'], *cfg.get('probe', ['--version'])], cwd, timeout=8)
         return cfg['bin']
     elif cfg['model'] in [m['id'] for m in endpoint(cfg, '/models')['data']]:
         return cfg['model']
@@ -406,7 +409,7 @@ def monitor(fleet, cfg, lane):
         try:
             with fleet.lock:
                 fleet.apply_requests()
-            provider = detect(lane, cfg)
+            provider = detect(lane, cfg, fleet.home)
             with fleet.lock:
                 waiting = lane_wait(fleet, lane)
                 if waiting and fleet.lane_state[lane]['kind'] in HELD:
