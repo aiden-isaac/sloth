@@ -135,22 +135,28 @@ class FleetTests(unittest.TestCase):
                 self.assertIsNone(f.claim('laptop'))
                 attempt = f.claim('kiro-cli')
                 self.assertEqual(attempt['id'], '1.1')
-                # Subprocess argv: prompt passed as the chat [INPUT] positional, answer
-                # captured from stdout (kiro-cli 2.37.0 has no exec subcommand / output file).
+                # Subprocess argv: prompt passed as the chat [INPUT] positional (kiro-cli
+                # 2.37.0 has no exec subcommand / output file). An implementation task is
+                # agentic, so the agent edits in place and the sentinel replaces a files
+                # dict; --trust-all-tools makes the working directory the whole of its
+                # reach, so that directory is the attempt worktree and nothing else.
                 captured = {}
                 def kiro_run(args, cwd, **kw):
-                    captured['args'] = args
-                    return '{"files": {"a": "ok"}}', '', 0
+                    captured['args'], captured['cwd'] = args, str(cwd)
+                    (Path(cwd) / 'a').write_text('ok')
+                    return '', '', 0
                 cfg = {'bin': '/fake/kiro', 'args': ['chat', '--trust-all-tools', '--no-interactive']}
                 with patch.object(fleet_service, 'provider_run', kiro_run):
                     result = fleet_service.generate(f, 'kiro-cli', cfg, '/fake/kiro', attempt)
                 self.assertEqual(captured['args'][:4],
                                  ['/fake/kiro', 'chat', '--trust-all-tools', '--no-interactive'])
                 self.assertTrue(captured['args'][-1].startswith('Implement the assigned task'))
-                self.assertEqual(result, {'files': {'a': 'ok'}})
-                # Acceptance parity: result flows through the same path, marking the checkbox.
+                self.assertEqual(captured['cwd'], str(f.home / '.attempts' / attempt['token']))
+                self.assertEqual(result, {'edited': True})
+                # Acceptance parity: the diff flows through the same path, marking the checkbox.
                 f.finish('kiro-cli', attempt, result)
             self.assertIn('- [x] 1.1', (repo / fleet.CHANGE / 'tasks.md').read_text())
+            self.assertEqual(fleet.run(['git', 'show', 'HEAD:a'], repo), 'ok')
 
     def test_import_preserves_source_history_on_separate_branch(self):
         from pathlib import Path
@@ -587,20 +593,24 @@ class FleetTests(unittest.TestCase):
         from sloth import fleet_service
         with tempfile.TemporaryDirectory() as tmp:
             f = fleet.Fleet(tmp)
-            planned(f, [dict(title='Make a', floor=1, deps=[], read=[], edit=['a'], check=['true'])])
+            f.create('demo', 'demo')
+            f.online.update(dict.fromkeys(fleet.LANES, True))
             attempt = f.claim('subscription')
+            self.assertEqual(attempt['id'], 'explore')
             captured = {}
             def codex_run(args, cwd, **kw):
                 captured['args'] = args
-                Path(args[args.index('-o') + 1]).write_text('{"files": {"a": "ok"}}')
+                Path(args[args.index('-o') + 1]).write_text('{"exploration": "Options"}')
                 return '', '', 0
             with patch.object(fleet_service, 'provider_run', codex_run):
                 result = fleet_service.generate(f, 'subscription', {}, 'gpt-6.2-sol', attempt)
             # --json makes stdout a JSONL event stream so a failure carries a code, while
-            # -o still delivers the final message the oracle stages parse.
+            # -o still delivers the final message the oracle stages parse. A planning stage
+            # is an oracle on every lane, so it keeps the read-only sandbox.
             self.assertIn('--json', captured['args'])
             self.assertIn('-o', captured['args'])
-            self.assertEqual(result, {'files': {'a': 'ok'}})
+            self.assertEqual(captured['args'][captured['args'].index('-s') + 1], 'read-only')
+            self.assertEqual(result, {'exploration': 'Options'})
             # A non-zero exit raises the classified class instead of an opaque stderr tail.
             def spent(args, cwd, **kw):
                 return '{"type":"error","error":{"code":"usage_limit_reached"}}\n', '', 1
@@ -612,6 +622,158 @@ class FleetTests(unittest.TestCase):
         config = Path(__file__).resolve().parents[1] / 'deploy' / 'fleet-jarlaxle.json'
         self.assertEqual(json.loads(config.read_text())['kiro-cli']['args'][-2:],
                          ['--output-format', 'stream-json'])
+
+    def test_generation_is_confined_to_the_attempt_worktree(self):
+        from sloth import fleet_service
+        # Every provider invocation, at every stage and on every lane, runs with the
+        # attempt's own worktree as its working directory. The kiro-cli branch used to
+        # fall back to '/' for an ordinary implementation task, which rooted a
+        # trusted-tools agent at the filesystem root, and both frontier branches used the
+        # live project repository for an imported project's planning stages.
+        answer = json.dumps({'exploration': 'Options', 'tasks': [], 'files': {}})
+        cwds = []
+        real = fleet_service.run
+        def service_run(args, cwd, **kw):
+            return json.dumps({'template': 'stub'}) if args[0] == 'openspec' else real(args, cwd, **kw)
+        def provider(args, cwd, **kw):
+            cwds.append(str(cwd))
+            if '-o' in args:
+                Path(args[args.index('-o') + 1]).write_text(answer)
+                return '', '', 0
+            return answer, '', 0
+        bodies = []
+        def completion(cfg, route, body=None):
+            bodies.append(body)
+            return {'choices': [{'message': {'content': answer}}]}
+        frontier = [('subscription', {}), ('kiro-cli', {'bin': '/fake/kiro', 'args': ['chat']})]
+        def generate_on(f, attempt, lanes):
+            with patch.object(fleet_service, 'provider_run', provider), \
+                 patch.object(fleet_service, 'run', service_run), \
+                 patch.object(fleet_service, 'endpoint', completion), \
+                 patch.dict('os.environ', SLOTH_CHECK_IMAGE='test'):
+                for lane, cfg in lanes:
+                    fleet_service.generate(f, lane, cfg, 'model', attempt)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            f = fleet.Fleet(tmp)
+            f.create('demo', 'demo')
+            repo = f.repo('demo')
+            f.online.update(dict.fromkeys(fleet.ALL_LANES, True))
+            (f.home / fleet.GATED['laptop']).touch()
+            explore = f.claim('subscription')
+            generate_on(f, explore, frontier)
+            f.finish('subscription', explore, {'exploration': 'Options'})
+            del f.active['subscription']
+            f.approve(repo, *f.review(repo)[:2])
+            plan = f.claim('subscription')
+            generate_on(f, plan, frontier)
+            with stubbed():
+                f.finish('subscription', plan, dict(spec='spec', proposal='p', design='d', tasks=[
+                    dict(title='Make a', floor=1, deps=[], read=[], edit=['a'], check=['true'])]))
+            del f.active['subscription']
+            f.approve(repo, *f.review(repo)[:2])
+            work = f.claim('laptop')
+            generate_on(f, work, [*frontier, ('laptop', {}), ('jarlaxle', {})])
+            # A local lane has no working directory to confine: it is an HTTP oracle. The
+            # laptop keeps today's schema-constrained contract, and jarlaxle's is left
+            # alone until someone verifies its server accepts response_format.
+            self.assertEqual(len(bodies), 2)
+            self.assertIn('response_format', bodies[0])
+            self.assertNotIn('response_format', bodies[1])
+            self.assertTrue(bodies[0]['messages'][0]['content'].endswith('/no_think'))
+            self.assertIs(bodies[0]['chat_template_kwargs']['enable_thinking'], False)
+            tokens = {explore['token'], plan['token'], work['token']}
+            self.assertEqual(len(cwds), 6)
+            for cwd in cwds:
+                self.assertNotIn(cwd, ('/', str(repo)))
+                self.assertEqual(Path(cwd).parent, f.home / '.attempts')
+                self.assertIn(Path(cwd).name, tokens)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / 'imports/demo'
+            change = source / 'openspec/changes/active'
+            change.mkdir(parents=True)
+            (change / 'tasks.md').write_text('- [ ] 1.1 Routine work')
+            fleet.run(['git', 'init', '-b', 'main'], source)
+            fleet.run(['git', 'add', '.'], source)
+            fleet.run(['git', '-c', 'user.name=Test', '-c', 'user.email=test@localhost',
+                      'commit', '-m', 'Work'], source)
+            f = fleet.Fleet(root / 'projects')
+            f.import_project('demo/active')
+            f.online.update(dict.fromkeys(fleet.ALL_LANES, True))
+            dispatch = f.claim('subscription')
+            self.assertEqual(dispatch['id'], 'dispatch')
+            # An imported project is the case where a planning stage used to be handed the
+            # live checkout, outside the worktree and fast-forward-merge discipline.
+            del cwds[:]
+            generate_on(f, dispatch, frontier)
+            self.assertEqual(len(cwds), 2)
+            for cwd in cwds:
+                self.assertNotIn(cwd, ('/', str(f.repo('demo'))))
+                self.assertEqual(Path(cwd), f.home / '.attempts' / dispatch['token'])
+
+    def test_agentic_frontier_attempt_edits_in_place_and_stays_in_scope(self):
+        from sloth import fleet_service
+        with tempfile.TemporaryDirectory() as tmp:
+            f = fleet.Fleet(tmp)
+            repo = planned(f, [dict(title='Make a', floor=3, deps=[], read=[], edit=['a'], check=['true']),
+                               dict(title='Make b', floor=3, deps=[], read=[], edit=['b'], check=['true'])])
+            attempt = f.claim('subscription')
+            self.assertEqual(attempt['id'], '1.1')
+            argv = {}
+            def agent(args, cwd, **kw):
+                argv['args'], argv['cwd'] = args, str(cwd)
+                (Path(cwd) / 'a').write_text('written in place')
+                scratch = Path(cwd) / '.codex' / 'sessions'
+                scratch.mkdir(parents=True)
+                (scratch / 'rollout.jsonl').write_text('{}\n')
+                return '', '', 0
+            with patch.object(fleet_service, 'provider_run', agent):
+                result = fleet_service.generate(f, 'subscription', {}, 'gpt-6.2-sol', attempt)
+            # Decision D2's flags, and nothing that would trade the provider's own sandbox
+            # away: the agent is confined to a throwaway worktree, so the second layer is
+            # free, and the approval policy is pinned because nobody is there to answer.
+            self.assertEqual(argv['args'][argv['args'].index('-s') + 1], 'workspace-write')
+            self.assertIn('approval_policy="never"', argv['args'])
+            for flag in ('read-only', '-o', '--yolo', 'danger-full-access', '-a',
+                         '--ask-for-approval', '--dangerously-bypass-approvals-and-sandbox'):
+                self.assertNotIn(flag, argv['args'])
+            self.assertEqual(argv['cwd'], str(f.home / '.attempts' / attempt['token']))
+            # The agent wrote the bytes itself, so there is no files dict to apply: the
+            # sentinel sends the harness to the diff that is already there, and the
+            # provider's own scratch directory is not an edit.
+            self.assertEqual(result, {'edited': True})
+            with stubbed():
+                f.finish('subscription', attempt, result)
+            self.assertIn('- [x] 1.1', (repo / fleet.CHANGE / 'tasks.md').read_text())
+            self.assertEqual(fleet.run(['git', 'show', 'HEAD:a'], repo), 'written in place')
+            self.assertNotIn('.codex', fleet.run(['git', 'ls-files'], repo))
+            self.assertEqual(f.attempt_state(repo), {})
+            del f.active['subscription']
+            stray = f.claim('subscription')
+            self.assertEqual((stray['id'], stray['attempt']), ('1.2', 1))
+            def wanderer(args, cwd, **kw):
+                (Path(cwd) / 'b').write_text('in scope')
+                (Path(cwd) / 'elsewhere.py').write_text('out of scope')
+                return '', '', 0
+            with patch.object(fleet_service, 'provider_run', wanderer):
+                result = fleet_service.generate(f, 'subscription', {}, 'gpt-6.2-sol', stray)
+            with stubbed(), patch.object(fleet_service, 'leased_generation', lambda *a, **kw: result):
+                fleet_service.attempt_worker(f, 'subscription', {}, 'gpt-6.2-sol', stray)
+            # A stray edit is an ordinary task-attributable failure: nothing is merged, the
+            # checkbox stays open, and exactly one of the three attempts is consumed.
+            entry = f.attempt_state(repo)['1.2']
+            self.assertEqual(entry['count'], 1)
+            self.assertIn('Edit outside declared scope: elsewhere.py', entry['reason'])
+            self.assertIn('Edit outside declared scope', f.feedback['demo', '1.2'])
+            self.assertNotIn('- [x] 1.2', (repo / fleet.CHANGE / 'tasks.md').read_text())
+            log = fleet.run(['git', 'log', '--oneline'], repo)
+            self.assertNotIn('Accept 1.2', log)
+            self.assertNotIn('Implement 1.2', log)
+            tracked = fleet.run(['git', 'ls-files'], repo)
+            self.assertNotIn('elsewhere.py', tracked)
+            self.assertNotIn('b', tracked.splitlines())
 
     def test_per_project_check_image_reaches_podman_and_the_prompts(self):
         from sloth import fleet_service

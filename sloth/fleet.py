@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -378,6 +379,48 @@ class Fleet:
         if state.pop(task, None) is not None:
             self.commit_attempts(repo, state, 'Release quarantine for ' + task)
 
+    def workspace(self, a):
+        # Every attempt - oracle or agentic - gets its own detached worktree of the
+        # attempt's immutable base, created before generation rather than after it, so no
+        # provider ever runs with the live project repository as its working directory.
+        # Reused when it already exists, because generation runs in the `generate` child
+        # and integration runs in the coordinator, each from its own Fleet instance.
+        wt = self.home / '.attempts' / a['token']
+        if not wt.exists():
+            wt.parent.mkdir(exist_ok=True)
+            run(['git', 'worktree', 'add', '--detach', str(wt), a['base']], self.repo(a['project']))
+        return wt
+
+    def clean_scratch(self, wt):
+        # An agentic provider drops its own state (.codex, .kiro) into its working
+        # directory, which would otherwise read as an out-of-scope edit. validate_tasks
+        # already refuses any edit or read path whose first component starts with a dot,
+        # so no declared work can ever live here and nothing real is discarded.
+        names = run(['git', 'ls-files', '--others', '--exclude-standard', '-z'], wt, preserve=True)
+        for name in {n.split('/')[0] for n in names.split('\0') if n}:
+            if name.startswith('.'):
+                path = wt / name
+                if path.is_dir() and not path.is_symlink():
+                    shutil.rmtree(path)
+                else:
+                    path.unlink()
+
+    def scope_diff(self, wt, task):
+        # The diff is what integrates, so the diff is what has to stay inside the task's
+        # declared edit scope: an agent writes the bytes itself and a returned files dict
+        # can name a path the harness then creates, and both must be checked the same way.
+        # A stray edit raises, which makes it an ordinary task-attributable failure for the
+        # attempt cap rather than something that merges because nobody looked.
+        self.clean_scratch(wt)
+        run(['git', 'add', '-A'], wt)
+        listing = run(['git', 'diff', '--cached', '--name-only', '--no-renames', '-z', 'HEAD'],
+                      wt, preserve=True)
+        changed = {name for name in listing.split('\0') if name}
+        stray = sorted(changed - set(task['edit']))
+        if stray:
+            raise ValueError('Edit outside declared scope: ' + ', '.join(stray))
+        return changed
+
     def gc_attempts(self):
         # Reap stale .attempts/<token> worktrees left by interrupted/failed acceptance
         # checks so a 24/7 run does not leak disk. Only worktrees git itself lists and
@@ -457,9 +500,7 @@ class Fleet:
 
     def finish(self, lane, a, result):
         repo = self.repo(a['project'])
-        wt = self.home / '.attempts' / a['token']
-        wt.parent.mkdir(exist_ok=True)
-        run(['git', 'worktree', 'add', '--detach', str(wt), a['base']], repo)
+        wt = self.workspace(a)
         target = wt / CHANGE
         checklist = import_checklist(wt)
         if a['id'] == 'dispatch':
@@ -481,7 +522,7 @@ class Fleet:
                 write(repo / '.fleet-dispatch.json', dict(source=stable_checklist(source), tasks=tasks))
                 self.clear_attempt(repo, a['id'])
                 self.commit(repo, 'Prepare dispatch review for imported checklist')
-            run(['git', 'worktree', 'remove', str(wt)], repo)
+            run(['git', 'worktree', 'remove', '--force', str(wt)], repo)
             return
         if a['id'] in ('explore', 'plan') and 'question' in result:
             question = result['question']
@@ -492,7 +533,7 @@ class Fleet:
                 (repo / 'QUESTION.md').write_text(question)
                 self.clear_attempt(repo, a['id'])
                 self.commit(repo, 'Pause planning for clarification')
-            run(['git', 'worktree', 'remove', str(wt)], repo)
+            run(['git', 'worktree', 'remove', '--force', str(wt)], repo)
             return
         if a['id'] == 'explore':
             exploration = result['exploration']
@@ -503,7 +544,7 @@ class Fleet:
                 (repo / 'EXPLORATION.md').write_text(exploration)
                 self.clear_attempt(repo, a['id'])
                 self.commit(repo, 'Record exploration for review')
-            run(['git', 'worktree', 'remove', str(wt)], repo)
+            run(['git', 'worktree', 'remove', '--force', str(wt)], repo)
             return
         if a['id'] == 'plan':
             tasks = result['tasks']
@@ -517,7 +558,8 @@ class Fleet:
                 f"- [ ] 1.{i} {t['title']}\n" for i, t in enumerate(tasks, 1)))
             write(target / 'fleet.json', tasks)
             run(['openspec', 'validate', 'initial-project', '--strict', '--no-interactive'], wt)
-        else:
+            self.clean_scratch(wt)
+        elif 'files' in result:
             files = result['files']
             if (not files and not checklist) or not set(files) <= set(a['task']['edit']):
                 raise ValueError('Result outside assigned edit scope')
@@ -525,8 +567,15 @@ class Fleet:
                 path = task_path(wt, name)
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(content)
-        if a['id'] != 'plan' and run(['git', 'status', '--porcelain'], wt):
-            self.commit(wt, 'Implement ' + a['id'])
+        elif not result.get('edited'):
+            raise ValueError('Result outside assigned edit scope')
+        if a['id'] != 'plan':
+            # An agentic attempt wrote into this worktree itself and an oracle attempt's
+            # returned files were just written into it, so from here on both are the same
+            # diff and are held to the same declared scope.
+            self.scope_diff(wt, a['task'])
+            if run(['git', 'status', '--porcelain'], wt):
+                self.commit(wt, 'Implement ' + a['id'])
         while True:
             with self.lock:
                 self.check_attempt(repo, lane, a)
@@ -548,5 +597,5 @@ class Fleet:
                 self.clear_attempt(wt, a['id'])
                 self.commit(wt, 'Accept ' + a['id'])
                 run(['git', 'merge', '--ff-only', run(['git', 'rev-parse', 'HEAD'], wt)], repo)
-                run(['git', 'worktree', 'remove', str(wt)], repo)
+                run(['git', 'worktree', 'remove', '--force', str(wt)], repo)
                 return

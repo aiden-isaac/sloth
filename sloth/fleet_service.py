@@ -99,6 +99,16 @@ def classify(stdout, stderr, returncode):
 
 def generate(fleet, lane, cfg, provider, a):
     repo = fleet.repo(a['project'])
+    # Generation runs in the attempt's own throwaway worktree, never in the live project
+    # repository and never at the filesystem root: a frontier lane edits in place here
+    # with trusted tools, so its working directory is the whole of its reach.
+    wt = fleet.workspace(a)
+    # Decision D1, the hybrid posture: only implementation work is agentic, and only on a
+    # frontier lane. Planning stages stay JSON oracles on every lane because their output
+    # is OpenSpec artifacts the harness validates and a schema-pinned dispatch manifest;
+    # local lanes stay oracles because a 4096-token --chat-only endpoint at ~2.8 tok/s has
+    # no tool loop to drive. Both halves get the same confinement and diff validation.
+    agentic = lane in ('subscription', 'kiro-cli') and a['id'] not in ('explore', 'plan', 'dispatch')
     brief = (repo / 'BRIEF.md').read_text()
     checklist = import_checklist(repo)
     if a['id'] == 'dispatch':
@@ -141,23 +151,36 @@ def generate(fleet, lane, cfg, provider, a):
                   + '\nOpenSpec templates:\n' + json.dumps(templates) + '\nProject brief:\n' + brief
                   + '\nReviewed exploration:\n' + (repo / 'EXPLORATION.md').read_text())
     else:
-        files = {}
-        for name in a['task']['read'] + a['task']['edit']:
-            try:
-                files[name] = run(['git', 'show', a['base'] + ':' + name], repo, preserve=True)
-            except ValueError:
-                if name in a['task']['read']:
-                    raise
-        prompt = ('Implement the assigned task. Return a JSON object with one field named files. '
-                  'Inside files use the exact assigned edit paths as keys and complete file contents as strings.\n'
-                  + json.dumps(dict(brief=brief, task=a['task'], files=files,
-                                    spec=(checklist or repo / 'openspec/changes/initial-project/specs/project/spec.md').read_text())))
+        spec = (checklist or repo / 'openspec/changes/initial-project/specs/project/spec.md').read_text()
+        if agentic:
+            prompt = ('Implement the assigned task by editing files in place. Your working directory '
+                      'is a disposable Git worktree of the project: the paths in the edit field are the '
+                      'only ones you may create or modify, and every other path must be left exactly as '
+                      'it is. Do not run any git command and do not use the network. The harness commits '
+                      'the result, validates the diff against the declared edit scope and rejects the '
+                      'attempt when anything outside it changed.\n'
+                      + json.dumps(dict(brief=brief, task=a['task'], spec=spec)))
+        else:
+            files = {}
+            for name in a['task']['read'] + a['task']['edit']:
+                try:
+                    files[name] = run(['git', 'show', a['base'] + ':' + name], repo, preserve=True)
+                except ValueError:
+                    if name in a['task']['read']:
+                        raise
+            prompt = ('Implement the assigned task. Return a JSON object with one field named files. '
+                      'Inside files use the exact assigned edit paths as keys and complete file contents as strings.\n'
+                      + json.dumps(dict(brief=brief, task=a['task'], files=files, spec=spec)))
     imported = repo / '.fleet-import.json'
-    inspect_repo = imported.exists() and a['id'] in ('explore', 'plan', 'dispatch')
-    if inspect_repo and a['id'] != 'dispatch':
+    # The attempt worktree is itself a checkout of the imported project, so the inspection
+    # instruction points at the model's own working directory instead of handing it the
+    # live repository as a cwd.
+    inspect_repo = imported.exists()
+    if inspect_repo and a['id'] in ('explore', 'plan'):
         change = json.loads(imported.read_text())['change']
-        prompt += (f'\nInspect this read-only Git checkout and openspec/changes/{change}/. '
-                   'Account for existing implementation, tests and completed work. Cite file paths.')
+        prompt += (f'\nInspect the Git checkout in your working directory and openspec/changes/{change}/. '
+                   'It is a disposable copy and you must not edit it. Account for existing '
+                   'implementation, tests and completed work. Cite file paths.')
     if a.get('feedback'):
         prompt += '\nPrevious attempt failed verification:\n' + a['feedback']
     if lane == 'subscription':
@@ -175,26 +198,37 @@ def generate(fleet, lane, cfg, provider, a):
                 schema.write_text(json.dumps(dict(type='object', required=['tasks'],
                     properties={'tasks': {'type': 'array', 'items': item}}, additionalProperties=False)))
                 schema_args = ['--output-schema', str(schema)]
+            # Decision D2. An agentic attempt has to write, and `workspace-write` grants
+            # exactly its working directory - the throwaway worktree - keeping Codex's own
+            # sandbox as a layer underneath the network-isolated acceptance check. The
+            # approval policy is pinned because an approval prompt would block an
+            # unattended run forever. Never `--yolo` or `-s danger-full-access`, which
+            # would give that layer away for nothing; never `-a never`, which exits 2 on
+            # `codex exec` 0.166.0. Oracle stages keep the read-only sandbox and the
+            # final-message file they parse.
+            sandbox = (['-s', 'workspace-write', '-c', 'approval_policy="never"'] if agentic
+                       else ['-s', 'read-only', '-o', str(out)])
             stdout, stderr, code = provider_run(
                 ['codex', 'exec', '--json', *schema_args, '--model', 'gpt-6.2-sol',
                  '-c', 'model_reasoning_effort="high"', '--ephemeral', '--skip-git-repo-check',
-                 '-s', 'read-only', '-o', str(out), '-'],
-                repo if inspect_repo and a['id'] != 'dispatch' else tmp, data=prompt, timeout=900)
+                 *sandbox, '-'],
+                wt, data=prompt, timeout=900)
             if code:
                 raise ProviderError(classify(stdout, stderr, code), (stderr or stdout).strip()[-500:])
-            answer = out.read_text()
+            answer = '' if agentic else out.read_text()
     elif lane == 'kiro-cli':
         # STAGED, NOT ENABLED. This branch only runs when a task is manually routed to
-        # kiro-cli, which the owner is deliberately not doing yet (no credit spend). The
-        # argv below matches kiro-cli 2.37.0 (`chat --trust-all-tools --no-interactive
-        # <prompt>` with the response on stdout); there is no `exec` subcommand and no
-        # output-file flag. The example config in deploy/fleet-jarlaxle.json also passes
-        # `--output-format stream-json`, which turns stdout into ACP event lines so a
-        # failure classifies: reading the answer out of those events is still to be
-        # written, so the lane stays staged. See docs/fleet.md and
-        # .agents/tasks/kiro-cli-detect-and-fleet-safe-tasks.md.
-        stdout, stderr, code = provider_run([cfg['bin'], *cfg.get('args', []), prompt],
-                                            repo if inspect_repo and a['id'] != 'dispatch' else '/',
+        # kiro-cli, which the owner is deliberately not doing yet (no credit spend), and
+        # the lane never auto-dispatches. The argv matches kiro-cli 2.37.0 (`chat
+        # --trust-all-tools --no-interactive <prompt>` with the response on stdout); there
+        # is no `exec` subcommand and no output-file flag. `--trust-all-tools` is what
+        # makes the working directory the whole of the agent's reach, so the cwd is the
+        # attempt worktree and nothing else. An implementation task is agentic and needs
+        # no answer parsed back; a planning stage routed here still has to return JSON out
+        # of the `--output-format stream-json` ACP event lines, and reading it out of the
+        # final agent-message event is not written yet, so that half stays staged. See
+        # docs/fleet.md and .agents/tasks/kiro-cli-detect-and-fleet-safe-tasks.md.
+        stdout, stderr, code = provider_run([cfg['bin'], *cfg.get('args', []), prompt], wt,
                                             timeout=900)
         if code:
             raise ProviderError(classify(stdout, stderr, code), (stderr or stdout).strip()[-500:])
@@ -202,7 +236,7 @@ def generate(fleet, lane, cfg, provider, a):
     else:
         body = dict(model=provider, messages=[dict(role='user', content=prompt + '\n/no_think')],
                     stream=False, chat_template_kwargs={'enable_thinking': False})
-        if lane == 'laptop':
+        if cfg.get('json_schema', lane == 'laptop'):
             paths = {path: {'type': 'string'} for path in a['task']['edit']}
             schema = {'type': 'object', 'required': ['files'], 'properties': {
                 'files': {'type': 'object', 'properties': paths, 'minProperties': 0 if checklist else 1,
@@ -211,6 +245,11 @@ def generate(fleet, lane, cfg, provider, a):
                 'name': 'edited_files', 'schema': schema}}
         result = endpoint(cfg, '/chat/completions', body)
         answer = result['choices'][0]['message']['content']
+    if agentic:
+        # The agent wrote its result into the worktree, so there is no payload to decode.
+        # The sentinel tells finish() to validate and commit the diff that is already
+        # there; an oracle attempt still has to return real JSON below.
+        return {'edited': True}
     fields = {'dispatch': {'tasks'}, 'explore': {'exploration', 'question'}, 'plan': {'tasks', 'question'}}
     decoder = json.JSONDecoder()
     for i, ch in enumerate(answer):

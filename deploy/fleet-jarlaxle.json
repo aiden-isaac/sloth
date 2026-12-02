@@ -6,9 +6,10 @@
   "jarlaxle": {
     "url": "http://100.76.10.127:8765/v1",
     "model": "Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
-    "key_file": "~/moe-model-archive/server-data/api-key"
+    "key_file": "~/moe-model-archive/server-data/api-key",
+    "json_schema": false
   },
-  "laptop": {"url": "http://127.0.0.1:18879/v1", "model": "qwen3:8b"},
+  "laptop": {"url": "http://127.0.0.1:18879/v1", "model": "qwen3:8b", "json_schema": true},
   "kiro-cli": {"bin": "/home/aiden/.local/bin/kiro-cli", "args": ["chat", "--trust-all-tools", "--no-interactive", "--output-format", "stream-json"], "probe": ["whoami"]},
   "gc_interval": 3600,
   "projects": {
