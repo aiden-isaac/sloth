@@ -40,6 +40,7 @@ LANES = ('laptop', 'jarlaxle', 'subscription')
 GATED = {'laptop': 'laptop.available'}
 MANUAL_LANES = ('kiro-cli',)
 ALL_LANES = LANES + MANUAL_LANES
+ATTEMPT_CAP = 3
 PLAN = """Explore the brief, documenting assumptions and design decisions. Propose a spec-driven
 OpenSpec change named initial-project. Return JSON only with fields proposal, design, spec
 (Markdown strings, spec includes ## ADDED Requirements, ### Requirement: and #### Scenario:
@@ -90,6 +91,13 @@ def validate_tasks(tasks, imported=False):
         seen.add(t['id'] if imported else f'1.{i}')
 
 
+class Superseded(ValueError):
+    # The attempt lost its claim while it was running: the owner revoked the lane, a
+    # revised plan replaced the task, or another lane took it over. That is a
+    # cancellation, never a verification failure, so it must not consume an attempt.
+    pass
+
+
 class Fleet:
     def __init__(self, home):
         self.home = Path(home)
@@ -101,6 +109,7 @@ class Fleet:
         self.controls = json.loads(self.settings.read_text()) if self.settings.exists() else {}
         self.errors = {}
         self.feedback = {}
+        self.cancelled = {}
 
     def available(self, lane):
         flag = GATED.get(lane)
@@ -149,7 +158,8 @@ class Fleet:
             base = run(['git', 'rev-parse', 'HEAD'], clone)
             checklist_items(task_path(clone, f'openspec/changes/{change}/tasks.md', exists=True).read_text())
             reserved = ['.approved-dispatch', '.fleet-dispatch.json', '.fleet-dispatch.tmp', 'BRIEF.md', 'EXPLORATION.md', 'QUESTION.md', '.fleet-import.json',
-                        '.fleet-import.tmp', '.fleet-assignments.tmp', '.fleet-assignments.json', '.approved-proposal', '.approved-exploration']
+                        '.fleet-import.tmp', '.fleet-assignments.tmp', '.fleet-assignments.json', '.approved-proposal', '.approved-exploration',
+                        '.fleet-attempts.json', '.fleet-attempts.tmp']
             if any(os.path.lexists(clone / name) for name in reserved):
                 raise ValueError('Source already uses a reserved fleet path')
             run(['git', 'switch', '--no-track', '-c', 'sloth/' + repo.name], clone)
@@ -285,6 +295,69 @@ class Fleet:
     def projects(self):
         return sorted(p for p in self.home.iterdir() if (p / 'BRIEF.md').is_file())
 
+    def attempt_state(self, repo):
+        path = repo / '.fleet-attempts.json'
+        return json.loads(path.read_text()) if path.exists() else {}
+
+    def write_attempts(self, repo, state):
+        path = repo / '.fleet-attempts.json'
+        if state:
+            write(path, state)
+        elif path.exists():
+            path.unlink()
+
+    def commit_attempts(self, repo, state, message):
+        self.write_attempts(repo, state)
+        if run(['git', 'status', '--porcelain'], repo):
+            self.commit(repo, message)
+
+    def record_attempt(self, repo, task):
+        # The attempt is recorded before it runs, mirroring the terminal harness
+        # (runner.py:254-256), so a killed coordinator cannot forget that it happened.
+        state = self.attempt_state(repo)
+        entry = state.setdefault(task, {})
+        entry['count'] = entry.get('count', 0) + 1
+        self.commit_attempts(repo, state, f"Record attempt {entry['count']}/{ATTEMPT_CAP} for {task}")
+        return entry['count']
+
+    def release_attempt(self, repo, task, reason):
+        # A cancellation is not the task's fault, so it hands the attempt back.
+        state = self.attempt_state(repo)
+        entry = state.get(task)
+        if entry is None:
+            return
+        entry['count'] = max(0, entry.get('count', 0) - 1)
+        entry['cancelled'] = reason[:500]
+        self.commit_attempts(repo, state, 'Release attempt for ' + task)
+
+    def fail_attempt(self, repo, task, kind, reason):
+        state = self.attempt_state(repo)
+        entry = state.setdefault(task, {})
+        text = re.sub(r'\s+', ' ', reason).strip()
+        signature = hashlib.sha256(json.dumps([kind, text]).encode()).hexdigest()
+        # An identical failure twice in a row means another attempt would only repeat it,
+        # exactly as runner.py:300-304 refuses to retry one.
+        if entry.get('signature') == signature or entry.get('count', 0) >= ATTEMPT_CAP:
+            entry['quarantined'] = True
+        entry.update(kind=kind, reason=text[:500], signature=signature)
+        self.commit_attempts(repo, state, 'Record failure for ' + task)
+        return entry
+
+    def clear_attempt(self, repo, task):
+        # A completed attempt leaves no ledger entry. This never commits on its own: every
+        # call site is immediately followed by the commit that records the completion (the
+        # Accept commit in the attempt worktree, or the review handoff in the project
+        # repo), and an extra commit here would move the project head out from under
+        # finish()'s fast-forward merge.
+        state = self.attempt_state(repo)
+        if state.pop(task, None) is not None:
+            self.write_attempts(repo, state)
+
+    def release_quarantine(self, repo, task):
+        state = self.attempt_state(repo)
+        if state.pop(task, None) is not None:
+            self.commit_attempts(repo, state, 'Release quarantine for ' + task)
+
     def gc_attempts(self):
         # Reap stale .attempts/<token> worktrees left by interrupted/failed acceptance
         # checks so a 24/7 run does not leak disk. Only worktrees git itself lists and
@@ -317,6 +390,7 @@ class Fleet:
                 continue
             tasks = self.tasks(repo)
             assignments = self.assignments(repo)
+            ledger = self.attempt_state(repo)
             busy = [a for a in self.active.values() if a['project'] == repo.name]
             for key, t in tasks.items():
                 if lane in MANUAL_LANES:
@@ -324,7 +398,10 @@ class Fleet:
                 else:
                     eligible = (t['floor'] <= LANES.index(lane) + 1
                                 and assignments.get(key) in (None, '', lane))
-                if (not eligible or set(t['deps']).intersection(tasks)
+                # A quarantined task stays in tasks() so its dependents stay blocked below,
+                # but no lane may claim it again until the owner releases it.
+                if (not eligible or ledger.get(key, {}).get('quarantined')
+                    or set(t['deps']).intersection(tasks)
                     or any(a['id'] == key or set(a['task']['edit']).intersection(t['read'] + t['edit'])
                            or set(t['edit']).intersection(a['task']['read']) for a in busy)):
                     continue
@@ -334,6 +411,7 @@ class Fleet:
             a = dict(project=repo.name, id=key, task=t, token=uuid.uuid4().hex,
                      base=run(['git', 'rev-parse', 'HEAD'], repo),
                      feedback=self.feedback.get((repo.name, key)))
+            a['attempt'] = self.record_attempt(repo, key)
             receipt = repo / ('.approved-exploration' if key == 'plan' else '.approved-proposal')
             if key != 'dispatch' and import_checklist(repo):
                 receipt = repo / '.approved-dispatch'
@@ -345,11 +423,11 @@ class Fleet:
 
     def check_attempt(self, repo, lane, attempt):
         if self.active.get(lane) != attempt or self.review(repo):
-            raise ValueError('Attempt superseded')
+            raise Superseded('Attempt superseded')
         if import_checklist(repo) and attempt['id'] not in self.tasks(repo):
-            raise ValueError('Imported checklist changed')
+            raise Superseded('Imported checklist changed')
         if 'revision' in attempt and (repo / attempt['review_receipt']).read_text() != attempt['revision']:
-            raise ValueError('Attempt superseded by a revised plan')
+            raise Superseded('Attempt superseded by a revised plan')
 
     def finish(self, lane, a, result):
         repo = self.repo(a['project'])
@@ -375,6 +453,7 @@ class Fleet:
                 if import_checklist(repo).read_text() != source:
                     raise ValueError('Checklist changed while preparing review')
                 write(repo / '.fleet-dispatch.json', dict(source=stable_checklist(source), tasks=tasks))
+                self.clear_attempt(repo, a['id'])
                 self.commit(repo, 'Prepare dispatch review for imported checklist')
             run(['git', 'worktree', 'remove', str(wt)], repo)
             return
@@ -385,6 +464,7 @@ class Fleet:
             with self.lock:
                 self.check_attempt(repo, lane, a)
                 (repo / 'QUESTION.md').write_text(question)
+                self.clear_attempt(repo, a['id'])
                 self.commit(repo, 'Pause planning for clarification')
             run(['git', 'worktree', 'remove', str(wt)], repo)
             return
@@ -395,6 +475,7 @@ class Fleet:
             with self.lock:
                 self.check_attempt(repo, lane, a)
                 (repo / 'EXPLORATION.md').write_text(exploration)
+                self.clear_attempt(repo, a['id'])
                 self.commit(repo, 'Record exploration for review')
             run(['git', 'worktree', 'remove', str(wt)], repo)
             return
@@ -438,6 +519,7 @@ class Fleet:
                     path = checklist or target / 'tasks.md'
                     path.write_text(TASK.sub(lambda m: m[1] + 'x' + m[3] if m[4] == a['id']
                                              else m[0], path.read_text()))
+                self.clear_attempt(wt, a['id'])
                 self.commit(wt, 'Accept ' + a['id'])
                 run(['git', 'merge', '--ff-only', run(['git', 'rev-parse', 'HEAD'], wt)], repo)
                 run(['git', 'worktree', 'remove', str(wt)], repo)

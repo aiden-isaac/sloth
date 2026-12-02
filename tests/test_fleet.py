@@ -1,11 +1,42 @@
+import contextlib
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from sloth import fleet
+
+
+@contextlib.contextmanager
+def stubbed():
+    """Stub the openspec and podman calls the way every fleet test does, keeping real git."""
+    real = fleet.run
+    def command(args, cwd, **kw):
+        if args[0] not in ('openspec', 'podman'):
+            return real(args, cwd, **kw)
+    with patch.object(fleet, 'run', command), patch.dict('os.environ', SLOTH_CHECK_IMAGE='test'):
+        yield
+
+
+def planned(f, tasks):
+    """Drive a fresh project through both review gates so `tasks` are claimable."""
+    f.create('demo', 'demo')
+    repo = f.repo('demo')
+    f.online.update(dict.fromkeys(fleet.ALL_LANES, True))
+    (f.home / fleet.GATED['laptop']).touch()
+    exploration = f.claim('subscription')
+    f.finish('subscription', exploration, {'exploration': 'Options and tradeoffs'})
+    del f.active['subscription']
+    f.approve(repo, *f.review(repo)[:2])
+    planner = f.claim('subscription')
+    with stubbed():
+        f.finish('subscription', planner, dict(tasks=tasks, spec='spec', proposal='p', design='d'))
+    del f.active['subscription']
+    f.approve(repo, *f.review(repo)[:2])
+    return repo
 
 
 class FleetTests(unittest.TestCase):
@@ -224,23 +255,28 @@ class FleetTests(unittest.TestCase):
             # Stub ssh so the remote commands run against a local fleet home, and stub
             # systemctl so the GPU unit management is observable without real units.
             calls = root / 'systemctl.log'
+            ssh_log = root / 'ssh.log'
             (bin_dir / 'ssh').write_text(
                 '#!/usr/bin/env bash\n'
                 'while [[ "$1" == -* ]]; do [[ "$1" == -o ]] && shift; shift; done\n'
-                'shift\nexec bash -c "$*"\n')
+                f'shift\necho "$*" >> {ssh_log}\nexec bash -c "$*"\n')
             (bin_dir / 'systemctl').write_text(
-                f'#!/usr/bin/env bash\necho "$@" >> {calls}\n')
+                '#!/usr/bin/env bash\n'
+                f'echo "$@ flag=$(test -e {flag} && echo on || echo off)" >> {calls}\n')
             (bin_dir / 'notify-send').write_text('#!/usr/bin/env bash\nexit 0\n')
             for name in ('ssh', 'systemctl', 'notify-send'):
                 (bin_dir / name).chmod(0o755)
             # The lane control request runs `python3 -m sloth.fleet_service control ...`
-            # from the repo checkout, writing into the stubbed fleet home.
+            # from the repo checkout, writing into the stubbed fleet home. No coordinator
+            # is running, so the `off` path's confirmation always times out here.
             env = dict(os.environ, PATH=f'{bin_dir}:{os.environ["PATH"]}',
                        HOME=str(root), PYTHONPATH=str(repo_root),
                        SLOTH_HOST='stub', SLOTH_FLAG=str(flag),
-                       SLOTH_APP_DIR=str(repo_root), SLOTH_HOME='fleet-home')
+                       SLOTH_APP_DIR=str(repo_root), SLOTH_HOME='fleet-home',
+                       SLOTH_CONTROL_WAIT='0.25')
 
             def run_toggle(action):
+                ssh_log.write_text('')
                 return subprocess.run([str(script), action], env=env, capture_output=True,
                                       text=True, check=True)
 
@@ -257,12 +293,21 @@ class FleetTests(unittest.TestCase):
             run_toggle('toggle')
             self.assertTrue(flag.exists())
             self.assertEqual((requests / 'laptop').read_text(), '"enabled"')
-            run_toggle('off')
+            result = run_toggle('off')
             self.assertFalse(flag.exists())
             self.assertEqual((requests / 'laptop').read_text(), '"offline"')
+            # Off ordering: request the lane control, wait for the coordinator to confirm
+            # it, only then remove the flag and stop the model unit.
+            steps = ssh_log.read_text().splitlines()
+            request = next(i for i, s in enumerate(steps) if 'control laptop offline' in s)
+            removal = next(i for i, s in enumerate(steps) if 'rm -f' in s)
+            self.assertIn('--wait 0.25', steps[request])
+            self.assertLess(request, removal)
+            # An unconfirmed request warns loudly but still releases the GPU.
+            self.assertIn('not confirmed', result.stderr)
             log = calls.read_text()
-            self.assertIn('start sloth-laptop-model', log)
-            self.assertIn('stop sloth-laptop-model', log)
+            self.assertIn('start sloth-laptop-model flag=off', log)
+            self.assertIn('stop sloth-laptop-model flag=off', log)
 
     def test_apply_requests_sets_lane_offline_and_enabled(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -319,3 +364,110 @@ class FleetTests(unittest.TestCase):
             worktrees = fleet.run(['git', 'worktree', 'list', '--porcelain'], repo)
             self.assertIn(str(live), worktrees)
             self.assertNotIn(str(orphan), worktrees)
+
+    def test_attempt_ledger_caps_failures_and_survives_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            f = fleet.Fleet(tmp)
+            f.create('demo', 'demo')
+            repo = f.repo('demo')
+            self.assertEqual(f.attempt_state(repo), {})
+            # Three distinct failures: the third reaches the cap and quarantines the task
+            # with the reason still readable for the owner.
+            for number in (1, 2, 3):
+                self.assertEqual(f.record_attempt(repo, '1.1'), number)
+                entry = f.fail_attempt(repo, '1.1', 'failed', f'check exited {number}\n  twice')
+                self.assertEqual(entry.get('quarantined', False), number == fleet.ATTEMPT_CAP)
+            self.assertEqual(entry['reason'], 'check exited 3 twice')
+            self.assertEqual(entry['kind'], 'failed')
+            self.assertEqual(entry['count'], 3)
+            # A repeated identical signature quarantines on the second failure instead.
+            f.record_attempt(repo, '1.2')
+            self.assertNotIn('quarantined', f.fail_attempt(repo, '1.2', 'failed', 'same'))
+            f.record_attempt(repo, '1.2')
+            self.assertTrue(f.fail_attempt(repo, '1.2', 'failed', 'same')['quarantined'])
+            self.assertEqual(f.attempt_state(repo)['1.2']['count'], 2)
+            # Releasing an attempt does not consume it.
+            self.assertEqual(f.record_attempt(repo, '1.3'), 1)
+            f.release_attempt(repo, '1.3', 'availability withdrawn')
+            self.assertEqual(f.attempt_state(repo)['1.3']['count'], 0)
+            self.assertEqual(f.record_attempt(repo, '1.3'), 1)
+            # The ledger is committed, so a restarted coordinator reads the same state.
+            self.assertEqual(fleet.Fleet(tmp).attempt_state(repo), f.attempt_state(repo))
+            self.assertFalse(fleet.run(['git', 'status', '--porcelain'], repo))
+
+    def test_quarantine_blocks_every_lane_and_acceptance_clears_the_ledger(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            f = fleet.Fleet(tmp)
+            repo = planned(f, [dict(title='Make a', floor=1, deps=[], read=[], edit=['a'], check=['true']),
+                               dict(title='Make b', floor=1, deps=['1.1'], read=['a'], edit=['b'], check=['true'])])
+            for number, lane in enumerate(('laptop', 'jarlaxle', 'subscription'), 1):
+                attempt = f.claim(lane)
+                self.assertEqual((attempt['id'], attempt['attempt']), ('1.1', number))
+                del f.active[lane]
+                f.fail_attempt(repo, '1.1', 'failed', f'check exited {number}')
+            self.assertTrue(f.attempt_state(repo)['1.1']['quarantined'])
+            # The task stays in the checklist, so no lane claims it and its dependent
+            # stays blocked rather than running against missing work.
+            self.assertIn('1.1', f.tasks(repo))
+            self.assertTrue(all(f.claim(lane) is None for lane in fleet.ALL_LANES))
+            # Releasing the quarantine clears the entry and the task is claimable again.
+            f.release_quarantine(repo, '1.1')
+            self.assertEqual(f.attempt_state(repo), {})
+            attempt = f.claim('laptop')
+            self.assertEqual((attempt['id'], attempt['attempt']), ('1.1', 1))
+            with stubbed():
+                f.finish('laptop', attempt, {'files': {'a': 'ok'}})
+            # An accepted task leaves no ledger entry behind.
+            self.assertEqual(f.attempt_state(repo), {})
+            self.assertEqual(fleet.Fleet(tmp).attempt_state(repo), {})
+            del f.active['laptop']
+            self.assertEqual(f.claim('laptop')['id'], '1.2')
+
+    def test_cancellation_releases_the_attempt_without_recording_feedback(self):
+        from sloth import fleet_service
+        with tempfile.TemporaryDirectory() as tmp:
+            f = fleet.Fleet(tmp)
+            repo = planned(f, [dict(title='Make a', floor=1, deps=[], read=[], edit=['a'], check=['true'])])
+            retry = {}
+            attempt = f.claim('laptop')
+            # Availability withdrawn mid-attempt: the generation dies with a connection
+            # error that says nothing about the task.
+            (f.home / fleet.GATED['laptop']).unlink()
+            def dropped(*a, **kw):
+                raise ConnectionResetError('connection reset by peer')
+            with patch.object(fleet_service, 'leased_generation', dropped):
+                fleet_service.attempt_worker(f, 'laptop', {}, 'flash', attempt, retry)
+            self.assertEqual(f.feedback, {})
+            self.assertEqual(retry, {})
+            self.assertEqual(f.attempt_state(repo)['1.1']['count'], 0)
+            self.assertIn('connection reset', f.cancelled['laptop'])
+            self.assertNotIn('laptop', f.active)
+            # A genuine failure of a live lane does record feedback, a cooldown and an attempt.
+            (f.home / fleet.GATED['laptop']).touch()
+            attempt = f.claim('laptop')
+            def failed(*a, **kw):
+                raise ValueError('acceptance check exited 1')
+            with patch.object(fleet_service, 'leased_generation', failed):
+                fleet_service.attempt_worker(f, 'laptop', {}, 'flash', attempt, retry)
+            self.assertIn('acceptance check exited 1', f.feedback['demo', '1.1'])
+            self.assertGreater(retry['flash'], time.monotonic())
+            entry = f.attempt_state(repo)['1.1']
+            self.assertEqual((entry['count'], entry['kind']), (1, 'failed'))
+            self.assertIn('acceptance check exited 1', entry['reason'])
+
+    def test_quarantine_row_escapes_its_reason(self):
+        from sloth import fleet_service
+        with tempfile.TemporaryDirectory() as tmp:
+            f = fleet.Fleet(tmp)
+            f.create('demo', 'demo')
+            repo = f.repo('demo')
+            f.record_attempt(repo, '1.1')
+            reason = '<script>alert("1")</script> failed'
+            f.fail_attempt(repo, '1.1', 'failed', reason)
+            entry = f.fail_attempt(repo, '1.1', 'failed', reason)
+            self.assertTrue(entry['quarantined'])
+            row = fleet_service.quarantine_label('1.1', {'title': 'Make a'}, entry)
+            self.assertIn('1.1 Make a · quarantined · failed · ', row)
+            self.assertIn('attempt 1/3', row)
+            self.assertIn('&lt;script&gt;', row)
+            self.assertNotIn('<script>', row)

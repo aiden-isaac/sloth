@@ -9,8 +9,10 @@
 # Turning the laptop OFF also queues a control request that sets the laptop lane to
 # `offline`, so the coordinator immediately and cleanly cancels any in-flight laptop
 # attempt (SIGKILL before any commit, no corruption) and releases the GPU, instead of
-# draining for 10+ minutes at ~2.8 tok/s. Turning it ON sets the lane back to `enabled`.
-# Both the flag and the lane control move together.
+# draining for 10+ minutes at ~2.8 tok/s. The request is confirmed before the flag is
+# removed and the model unit is stopped, so the model does not vanish from under a
+# running attempt. Turning it ON sets the lane back to `enabled`. Both the flag and the
+# lane control move together.
 #
 # Usage: sloth-laptop-available [on|off|toggle]   (default: toggle)
 #
@@ -22,6 +24,7 @@
 #   SLOTH_APP_DIR     coordinator checkout for the control request (default below)
 #   SLOTH_HOME        coordinator SLOTH_FLEET_HOME                  (default below)
 #   SLOTH_CONTROL     1 to move the laptop lane control, 0 to skip  (default: 1)
+#   SLOTH_CONTROL_WAIT seconds to wait for the coordinator to apply `offline` (default: 20)
 set -euo pipefail
 
 host="${SLOTH_HOST:-jarlaxle}"
@@ -31,14 +34,18 @@ manage="${SLOTH_MANAGE_UNIT:-1}"
 app="${SLOTH_APP_DIR:-.local/share/sloth-fleet/app}"
 fleet_home="${SLOTH_HOME:-.local/share/sloth-fleet}"
 control="${SLOTH_CONTROL:-1}"
+control_wait="${SLOTH_CONTROL_WAIT:-20}"
 
 remote() { ssh -o BatchMode=yes "$host" "$@"; }
 
 current() { remote "test -e ${flag} && echo on || echo off"; }
 
+# $1 is the mode; pass $2 to block until the coordinator confirms it applied the mode.
 lane_control() {
   [ "$control" = 1 ] || return 0
-  remote "cd ${app} && SLOTH_FLEET_HOME=\"\$HOME/${fleet_home}\" python3 -m sloth.fleet_service control laptop $1"
+  wait_arg=""
+  [ -n "${2:-}" ] && wait_arg=" --wait $2"
+  remote "cd ${app} && SLOTH_FLEET_HOME=\"\$HOME/${fleet_home}\" python3 -m sloth.fleet_service control laptop $1${wait_arg}"
 }
 
 action="${1:-toggle}"
@@ -54,7 +61,17 @@ if [ "$action" = on ]; then
   lane_control enabled
   notify="laptop available to fleet"
 else
-  lane_control offline
+  # Request the lane offline and wait for the coordinator to confirm it, so the in-flight
+  # attempt is cancelled before the model process goes away. The key was pressed to free
+  # the GPU, so an unconfirmed request still stops the unit: the coordinator-side
+  # cancellation detection added alongside this wait is what makes that remaining race
+  # safe, because the resulting generation error is recorded as a cancellation (no
+  # verification feedback, no attempt consumed) rather than blamed on the task.
+  if ! lane_control offline "$control_wait"; then
+    warning="lane control not confirmed in ${control_wait}s; stopping the model anyway"
+    command -v notify-send >/dev/null 2>&1 && notify-send "Sloth" "$warning" || true
+    echo "$warning" >&2
+  fi
   remote "rm -f ${flag}"
   [ "$manage" = 1 ] && systemctl --user stop "$unit"
   notify="laptop withdrawn from fleet"

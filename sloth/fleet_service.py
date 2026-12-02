@@ -17,7 +17,8 @@ import time
 import urllib.request
 from urllib.parse import parse_qs
 
-from .fleet import Fleet, LANES, ALL_LANES, MANUAL_LANES, PLAN, import_checklist, run
+from .fleet import (ATTEMPT_CAP, Fleet, LANES, ALL_LANES, MANUAL_LANES, PLAN, Superseded,
+                    import_checklist, run)
 
 
 def endpoint(cfg, route, body=None):
@@ -155,6 +156,12 @@ def generate(fleet, lane, cfg, provider, a):
     raise ValueError('Model returned no usable JSON result')
 
 
+class Cancelled(Exception):
+    # Raised where the attempt lost its claim before it could report a result. Distinct
+    # from a verification failure, which is the only thing allowed to consume an attempt.
+    pass
+
+
 def leased_generation(fleet, lane, cfg, provider, attempt):
     job = json.dumps([str(fleet.home), lane, cfg, provider, attempt])
     with subprocess.Popen([sys.executable, '-m', 'sloth.fleet_service', 'generate'],
@@ -165,7 +172,7 @@ def leased_generation(fleet, lane, cfg, provider, attempt):
             while time.monotonic() < deadline:
                 with fleet.lock:
                     if fleet.active.get(lane) != attempt:
-                        raise ValueError('Attempt superseded')
+                        raise Cancelled('Attempt superseded')
                 try:
                     out, err = child.communicate(job, timeout=1)
                     if child.returncode:
@@ -179,25 +186,49 @@ def leased_generation(fleet, lane, cfg, provider, attempt):
                 os.killpg(child.pid, signal.SIGKILL)
 
 
+def is_cancellation(fleet, lane, attempt, exc):
+    # The owner withdrawing the lane, a revised plan and a lane takeover all kill the
+    # attempt mid-flight, and the resulting exception says nothing about the task. Only a
+    # task-attributable failure may teach the next prompt or consume one of three attempts.
+    return bool(isinstance(exc, (Cancelled, Superseded))
+                or fleet.active.get(lane) != attempt
+                or fleet.controls.get(lane, 'enabled') != 'enabled'
+                or not fleet.available(lane)
+                or (fleet.home / 'control-requests' / lane).exists())
+
+
+def attempt_worker(fleet, lane, cfg, provider, attempt, retry):
+    try:
+        result = leased_generation(fleet, lane, cfg, provider, attempt)
+        with fleet.lock:
+            if fleet.active.get(lane) != attempt:
+                raise Cancelled('Attempt superseded')
+        fleet.finish(lane, attempt, result)
+    except Exception as exc:
+        with fleet.lock:
+            repo = fleet.repo(attempt['project'])
+            note = str(exc)[-500:]
+            if is_cancellation(fleet, lane, attempt, exc):
+                fleet.cancelled[lane] = note
+                fleet.release_attempt(repo, attempt['id'], note)
+            else:
+                fleet.errors[lane] = note
+                fleet.feedback[attempt['project'], attempt['id']] = note
+                retry[provider] = time.monotonic() + 120
+                fleet.fail_attempt(repo, attempt['id'], 'failed', note)
+    finally:
+        with fleet.lock:
+            if fleet.active.get(lane) == attempt:
+                fleet.active.pop(lane)
+
+
+def quarantine_label(key, task, entry):
+    return html.escape(f"{key} {task['title']} · quarantined · {entry.get('kind', 'failed')} · "
+                       f"{entry.get('reason', '')} · attempt {entry.get('count', 0)}/{ATTEMPT_CAP}")
+
+
 def monitor(fleet, cfg, lane):
     retry = {}
-    def worker(provider, attempt):
-        try:
-            result = leased_generation(fleet, lane, cfg, provider, attempt)
-            with fleet.lock:
-                if fleet.active.get(lane) != attempt:
-                    return
-            fleet.finish(lane, attempt, result)
-        except Exception as exc:
-            with fleet.lock:
-                if fleet.active.get(lane) == attempt:
-                    fleet.errors[lane] = str(exc)[-500:]
-                    fleet.feedback[attempt['project'], attempt['id']] = fleet.errors[lane]
-                    retry[provider] = time.monotonic() + 120
-        finally:
-            with fleet.lock:
-                if fleet.active.get(lane) == attempt:
-                    fleet.active.pop(lane)
     while True:
         try:
             with fleet.lock:
@@ -215,7 +246,9 @@ def monitor(fleet, cfg, lane):
                     a = fleet.claim(lane)
                     if a:
                         fleet.errors.pop(lane, None)
-                        threading.Thread(target=worker, args=(provider, a), daemon=True).start()
+                        fleet.cancelled.pop(lane, None)
+                        threading.Thread(target=attempt_worker, daemon=True,
+                                         args=(fleet, lane, cfg, provider, a, retry)).start()
         except Exception as exc:
             with fleet.lock:
                 fleet.online[lane] = None
@@ -257,6 +290,8 @@ def serve():
                         status.append(a['project'] + '/' + a['id'])
                     if fleet.errors.get(lane):
                         status.append(fleet.errors[lane])
+                    if fleet.cancelled.get(lane):
+                        status.append('cancelled: ' + fleet.cancelled[lane])
                     rows.append('<p><b>' + lane + '</b> ' + html.escape(' · '.join(status)) + form
                                 + '<input type="hidden" name="worker" value="' + lane + '"><select name="mode">'
                                 + options(['enabled', 'drain', 'offline']) + '</select> <button>Set mode</button></form>')
@@ -299,7 +334,15 @@ def serve():
                     tasks = fleet.tasks(repo)
                     if not tasks:
                         rows.append('<p>Completed</p>')
+                    ledger = fleet.attempt_state(repo)
                     for key, t in tasks.items():
+                        entry = ledger.get(key, {})
+                        if entry.get('quarantined'):
+                            rows.append('<p>' + quarantine_label(key, t, entry) + form
+                                        + f'<input type="hidden" name="project" value="{repo.name}">'
+                                        + f'<input type="hidden" name="task" value="{key}">'
+                                        + '<button name="release" value="1">Release</button></form>')
+                            continue
                         rows.append('<p>' + html.escape(f"{key} {t['title']} · floor {t['floor']} · "
                                     + (fleet.assignments(repo).get(key) or 'automatic')) + form
                                     + f'<input type="hidden" name="project" value="{repo.name}">'
@@ -346,6 +389,8 @@ def serve():
                             brief.write('\n\n' + q.read_text() + '\n' + p['answer'])
                         q.unlink()
                         fleet.commit(repo, 'Record project clarification')
+                    elif 'release' in p:
+                        fleet.release_quarantine(fleet.repo(p['project']), p['task'])
                     elif 'task' in p:
                         fleet.assign(p['project'], p['task'], '' if p['lane'] == 'automatic' else p['lane'])
                     else:
@@ -379,7 +424,26 @@ if __name__ == '__main__':
         # Queue an out-of-process lane control request for the running coordinator
         # (used by deploy/sloth-laptop-available to flip the laptop lane offline/enabled
         # alongside the availability flag). The service applies it on its next tick.
+        # With --wait <seconds> this blocks until the coordinator consumed the request
+        # and controls.json reports the mode, so the caller can order a GPU shutdown
+        # after the in-flight attempt was actually cancelled; a timeout exits non-zero.
+        args = sys.argv[2:]
+        wait = 0.0
+        if '--wait' in args:
+            index = args.index('--wait')
+            wait = float(args[index + 1])
+            del args[index:index + 2]
+        lane, mode = args
         home = Path(os.environ['SLOTH_FLEET_HOME']).expanduser()
-        Fleet(home / 'projects').request_control(sys.argv[2], sys.argv[3])
+        fleet = Fleet(home / 'projects')
+        fleet.request_control(lane, mode)
+        deadline = time.monotonic() + wait
+        while wait:
+            applied = json.loads(fleet.settings.read_text()) if fleet.settings.exists() else {}
+            if not (fleet.home / 'control-requests' / lane).exists() and applied.get(lane) == mode:
+                break
+            if time.monotonic() >= deadline:
+                sys.exit(f'Coordinator did not apply {lane} {mode} within {wait}s')
+            time.sleep(0.5)
     else:
         serve()
