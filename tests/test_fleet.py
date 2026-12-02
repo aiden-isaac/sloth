@@ -1,4 +1,5 @@
 import contextlib
+import json
 import os
 import subprocess
 import tempfile
@@ -137,12 +138,10 @@ class FleetTests(unittest.TestCase):
                 # captured from stdout (kiro-cli 2.37.0 has no exec subcommand / output file).
                 captured = {}
                 def kiro_run(args, cwd, **kw):
-                    if args[0] == '/fake/kiro':
-                        captured['args'] = args
-                        return '{"files": {"a": "ok"}}'
-                    return real(args, cwd, **kw)
+                    captured['args'] = args
+                    return '{"files": {"a": "ok"}}', '', 0
                 cfg = {'bin': '/fake/kiro', 'args': ['chat', '--trust-all-tools', '--no-interactive']}
-                with patch.object(fleet_service, 'run', kiro_run):
+                with patch.object(fleet_service, 'provider_run', kiro_run):
                     result = fleet_service.generate(f, 'kiro-cli', cfg, '/fake/kiro', attempt)
                 self.assertEqual(captured['args'][:4],
                                  ['/fake/kiro', 'chat', '--trust-all-tools', '--no-interactive'])
@@ -428,7 +427,6 @@ class FleetTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             f = fleet.Fleet(tmp)
             repo = planned(f, [dict(title='Make a', floor=1, deps=[], read=[], edit=['a'], check=['true'])])
-            retry = {}
             attempt = f.claim('laptop')
             # Availability withdrawn mid-attempt: the generation dies with a connection
             # error that says nothing about the task.
@@ -436,9 +434,9 @@ class FleetTests(unittest.TestCase):
             def dropped(*a, **kw):
                 raise ConnectionResetError('connection reset by peer')
             with patch.object(fleet_service, 'leased_generation', dropped):
-                fleet_service.attempt_worker(f, 'laptop', {}, 'flash', attempt, retry)
+                fleet_service.attempt_worker(f, 'laptop', {}, 'flash', attempt)
             self.assertEqual(f.feedback, {})
-            self.assertEqual(retry, {})
+            self.assertEqual(f.lane_state, {})
             self.assertEqual(f.attempt_state(repo)['1.1']['count'], 0)
             self.assertIn('connection reset', f.cancelled['laptop'])
             self.assertNotIn('laptop', f.active)
@@ -448,9 +446,10 @@ class FleetTests(unittest.TestCase):
             def failed(*a, **kw):
                 raise ValueError('acceptance check exited 1')
             with patch.object(fleet_service, 'leased_generation', failed):
-                fleet_service.attempt_worker(f, 'laptop', {}, 'flash', attempt, retry)
+                fleet_service.attempt_worker(f, 'laptop', {}, 'flash', attempt)
             self.assertIn('acceptance check exited 1', f.feedback['demo', '1.1'])
-            self.assertGreater(retry['flash'], time.monotonic())
+            self.assertGreater(f.lane_state['laptop']['until'], time.monotonic())
+            self.assertEqual(f.lane_state['laptop']['kind'], 'transient')
             entry = f.attempt_state(repo)['1.1']
             self.assertEqual((entry['count'], entry['kind']), (1, 'failed'))
             self.assertIn('acceptance check exited 1', entry['reason'])
@@ -471,3 +470,129 @@ class FleetTests(unittest.TestCase):
             self.assertIn('attempt 1/3', row)
             self.assertIn('&lt;script&gt;', row)
             self.assertNotIn('<script>', row)
+
+    def test_provider_failures_classify_on_structured_tokens(self):
+        from sloth import fleet_service
+        # One hand-written event line per documented token, in the shape each provider
+        # emits it: codex error codes on its `--json` stream, kiro-cli's AWS-shaped error
+        # on its `stream-json` stream. No provider is called and no quota is provoked.
+        cases = [
+            ('{"type":"error","error":{"code":"usage_limit_reached","message":"You have hit your usage limit"}}', 'quota_exhausted'),
+            ('{"type":"error","error":{"code":"quota_exceeded"}}', 'quota_exhausted'),
+            ('{"type":"error","error":{"code":"usage_not_included"}}', 'quota_exhausted'),
+            ('{"type":"error","error":{"code":"rate_limit_exceeded"}}', 'rate_limited'),
+            ('{"type":"error","error":{"code":"retry_limit"}}', 'rate_limited'),
+            ('{"type":"error","error":{"code":"refresh_token_failed"}}', 'auth_expired'),
+            ('{"type":"error","error":{"code":"connection_failed"}}', 'transient'),
+            ('{"error":{"name":"ThrottlingError","reason":"MONTHLY_REQUEST_COUNT","message":"limit"}}', 'quota_exhausted'),
+            ('{"error":{"name":"ThrottlingError","reason":"DailyRequestCount"}}', 'quota_exhausted'),
+            ('{"error":{"name":"ThrottlingError","reason":"InsufficientModelCapacity"}}', 'rate_limited'),
+            ('{"type":"error","error":{"code":"internal_agent_died"}}', 'transient'),
+        ]
+        for line, kind in cases:
+            with self.subTest(token=line):
+                stream = '{"type":"thread.started"}\nnot json at all\n' + line + '\n'
+                self.assertEqual(fleet_service.classify(stream, '', 1), kind)
+                # The same event on stderr classifies identically.
+                self.assertEqual(fleet_service.classify('', line, 1), kind)
+        # Prose is never classified, however suggestive it reads, because the same words
+        # appear in ordinary model output.
+        self.assertEqual(fleet_service.classify("You've hit your usage limit\n", '', 1), 'transient')
+        # A clean exit is not a failure at all.
+        self.assertIsNone(fleet_service.classify(cases[0][0], '', 0))
+
+    def test_quota_exhaustion_parks_the_lane_and_releases_the_attempt(self):
+        from sloth import fleet_service
+        with tempfile.TemporaryDirectory() as tmp:
+            f = fleet.Fleet(tmp)
+            repo = planned(f, [dict(title='Make a', floor=1, deps=[], read=[], edit=['a'], check=['true'])])
+            attempt = f.claim('subscription')
+            self.assertEqual((attempt['id'], attempt['attempt']), ('1.1', 1))
+            def spent(*a, **kw):
+                raise fleet_service.ProviderError('quota_exhausted', 'usage_limit_reached')
+            with patch.object(fleet_service, 'leased_generation', spent):
+                fleet_service.attempt_worker(f, 'subscription', {}, 'gpt-6.2-sol', attempt)
+            # A spent subscription is the provider's fault: the next prompt learns nothing
+            # from it, the attempt goes back, and the window is hours rather than minutes.
+            self.assertEqual(f.feedback, {})
+            self.assertEqual(f.attempt_state(repo)['1.1']['count'], 0)
+            state = f.lane_state['subscription']
+            self.assertEqual((state['kind'], state['strikes']), ('quota_exhausted', 1))
+            self.assertGreater(state['until'] - time.monotonic(), 3500)
+            # Codex login status stays green with zero quota, so the lane is reported
+            # offline for the window and the floor-1 task falls through the capability
+            # ladder to a local lane on a fresh count.
+            self.assertIsNone(f.online['subscription'])
+            self.assertIsNone(f.claim('subscription'))
+            local = f.claim('laptop')
+            self.assertEqual((local['id'], local['attempt']), ('1.1', 1))
+            # Throttling is the task's bad luck rather than the lane's health: it consumes
+            # the attempt, teaches the next prompt and leaves the lane online.
+            def throttled(*a, **kw):
+                raise fleet_service.ProviderError('rate_limited', 'rate_limit_exceeded')
+            with patch.object(fleet_service, 'leased_generation', throttled):
+                fleet_service.attempt_worker(f, 'laptop', {}, 'flash', local)
+            entry = f.attempt_state(repo)['1.1']
+            self.assertEqual((entry['count'], entry['kind']), (1, 'rate_limited'))
+            self.assertIn('rate_limit_exceeded', f.feedback['demo', '1.1'])
+            self.assertTrue(f.online['laptop'])
+            self.assertEqual(f.lane_state['laptop']['kind'], 'rate_limited')
+            # The lane row names the class and the remaining window, and says when a human
+            # is needed instead of a wait.
+            fleet_service.lane_penalty(f, 'jarlaxle', 'quota_exhausted', 'spent', now=0)
+            self.assertEqual(fleet_service.lane_badge(f, 'jarlaxle', now=3600 - 2880),
+                             'quota exhausted · retry in 48m')
+            fleet_service.lane_penalty(f, 'kiro-cli', 'auth_expired', 'logged out', now=0)
+            self.assertEqual(fleet_service.lane_badge(f, 'kiro-cli', now=0),
+                             'auth expired · needs login · retry in 30m')
+            self.assertEqual(fleet_service.lane_badge(f, 'kiro-cli', now=1800), '')
+            # Each class doubles from its own first window up to its own ceiling.
+            for kind, ladder in [('quota_exhausted', [3600, 7200, 14400, 21600, 21600]),
+                                 ('auth_expired', [1800, 1800]),
+                                 ('rate_limited', [60, 120, 240, 480, 900, 900]),
+                                 ('transient', [120, 120])]:
+                with self.subTest(kind=kind):
+                    f.lane_state.pop('jarlaxle', None)
+                    for strikes, delay in enumerate(ladder, 1):
+                        penalty = fleet_service.lane_penalty(f, 'jarlaxle', kind, 'again', now=0)
+                        self.assertEqual((penalty['strikes'], penalty['until']), (strikes, delay))
+                    self.assertEqual(fleet_service.lane_wait(f, 'jarlaxle', now=delay - 60), 60)
+                    self.assertEqual(fleet_service.lane_wait(f, 'jarlaxle', now=delay + 1), 0)
+            # A success drops the lane's backoff entry and the task's ledger entry.
+            f.lane_state.pop('jarlaxle', None)
+            again = f.claim('laptop')
+            with stubbed(), patch.object(fleet_service, 'leased_generation',
+                                         lambda *a, **kw: {'files': {'a': 'ok'}}):
+                fleet_service.attempt_worker(f, 'laptop', {}, 'flash', again)
+            self.assertNotIn('laptop', f.lane_state)
+            self.assertEqual(f.attempt_state(repo), {})
+
+    def test_provider_argv_carries_structured_event_flags(self):
+        from sloth import fleet_service
+        with tempfile.TemporaryDirectory() as tmp:
+            f = fleet.Fleet(tmp)
+            planned(f, [dict(title='Make a', floor=1, deps=[], read=[], edit=['a'], check=['true'])])
+            attempt = f.claim('subscription')
+            captured = {}
+            def codex_run(args, cwd, **kw):
+                captured['args'] = args
+                Path(args[args.index('-o') + 1]).write_text('{"files": {"a": "ok"}}')
+                return '', '', 0
+            with patch.object(fleet_service, 'provider_run', codex_run):
+                result = fleet_service.generate(f, 'subscription', {}, 'gpt-6.2-sol', attempt)
+            # --json makes stdout a JSONL event stream so a failure carries a code, while
+            # -o still delivers the final message the oracle stages parse.
+            self.assertIn('--json', captured['args'])
+            self.assertIn('-o', captured['args'])
+            self.assertEqual(result, {'files': {'a': 'ok'}})
+            # A non-zero exit raises the classified class instead of an opaque stderr tail.
+            def spent(args, cwd, **kw):
+                return '{"type":"error","error":{"code":"usage_limit_reached"}}\n', '', 1
+            with patch.object(fleet_service, 'provider_run', spent):
+                with self.assertRaises(fleet_service.ProviderError) as caught:
+                    fleet_service.generate(f, 'subscription', {}, 'gpt-6.2-sol', attempt)
+            self.assertEqual(caught.exception.kind, 'quota_exhausted')
+        # The documented kiro-cli invocation asks for the same machine-readable stream.
+        config = Path(__file__).resolve().parents[1] / 'deploy' / 'fleet-jarlaxle.json'
+        self.assertEqual(json.loads(config.read_text())['kiro-cli']['args'][-2:],
+                         ['--output-format', 'stream-json'])

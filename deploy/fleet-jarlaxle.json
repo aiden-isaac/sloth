@@ -9,5 +9,5 @@
     "key_file": "~/moe-model-archive/server-data/api-key"
   },
   "laptop": {"url": "http://127.0.0.1:18879/v1", "model": "qwen3:8b"},
-  "kiro-cli": {"bin": "/home/aiden/.local/bin/kiro-cli", "args": ["chat", "--trust-all-tools", "--no-interactive"], "probe": ["whoami"]}
+  "kiro-cli": {"bin": "/home/aiden/.local/bin/kiro-cli", "args": ["chat", "--trust-all-tools", "--no-interactive", "--output-format", "stream-json"], "probe": ["whoami"]}
 }

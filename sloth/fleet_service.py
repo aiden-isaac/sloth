@@ -42,6 +42,61 @@ def detect(lane, cfg):
         return cfg['model']
 
 
+class ProviderError(Exception):
+    # A failure of the provider rather than of the task: the lane is out of quota, logged
+    # out, throttled or unreachable. `kind` is one of the four classes classify() returns
+    # and decides both the lane's backoff window and whether the attempt is handed back.
+    def __init__(self, kind, message):
+        super().__init__(message)
+        self.kind = kind
+
+
+def provider_run(args, cwd, *, data=None, timeout=900):
+    # Unlike fleet.run this never raises and returns the whole capture: the structured
+    # event lines classify() reads are on stdout, which a raised ValueError would discard
+    # in favour of a stderr tail.
+    p = subprocess.run(args, cwd=cwd, input=data, capture_output=True, text=True, timeout=timeout)
+    return p.stdout, p.stderr, p.returncode
+
+
+QUOTA_TOKENS = ('usage_limit_reached', 'quota_exceeded', 'usage_not_included')
+LIMIT_TOKENS = ('rate_limit_exceeded', 'retry_limit')
+MONTHLY_TOKENS = ('MONTHLY_REQUEST_COUNT', 'DailyRequestCount')
+
+
+def classify(stdout, stderr, returncode):
+    # Both frontier providers report failures as structured events (codex `--json`,
+    # kiro-cli `--output-format stream-json`), so only JSON-decodable lines are consulted
+    # and the tokens are matched inside their keys and string fields. Prose is never
+    # classified: a free-text line that happens to say "usage limit" means nothing here,
+    # because the same words appear in ordinary model output. `connection_failed` and
+    # every unrecognised code fall through to transient, which keeps the historic
+    # two-minute cooldown as the default behaviour.
+    if not returncode:
+        return None
+    def strings(value):
+        if isinstance(value, str):
+            return [value]
+        if isinstance(value, dict):
+            value = [*value.keys(), *value.values()]
+        return [s for v in value for s in strings(v)] if isinstance(value, list) else []
+    found = []
+    for line in (stdout + '\n' + stderr).splitlines():
+        try:
+            found.extend(strings(json.loads(line)))
+        except ValueError:
+            pass
+    text = '\n'.join(found)
+    throttling = 'ThrottlingError' in text
+    if any(t in text for t in QUOTA_TOKENS) or (throttling and any(t in text for t in MONTHLY_TOKENS)):
+        return 'quota_exhausted'
+    if 'refresh_token_failed' in text:
+        return 'auth_expired'
+    if throttling or any(t in text for t in LIMIT_TOKENS):
+        return 'rate_limited'
+    return 'transient'
+
+
 def generate(fleet, lane, cfg, provider, a):
     repo = fleet.repo(a['project'])
     brief = (repo / 'BRIEF.md').read_text()
@@ -116,21 +171,30 @@ def generate(fleet, lane, cfg, provider, a):
                 schema.write_text(json.dumps(dict(type='object', required=['tasks'],
                     properties={'tasks': {'type': 'array', 'items': item}}, additionalProperties=False)))
                 schema_args = ['--output-schema', str(schema)]
-            run(['codex', 'exec', *schema_args, '--model', 'gpt-6.2-sol', '-c', 'model_reasoning_effort="high"',
-                 '--ephemeral', '--skip-git-repo-check', '-s', 'read-only', '-o', str(out), '-'],
+            stdout, stderr, code = provider_run(
+                ['codex', 'exec', '--json', *schema_args, '--model', 'gpt-6.2-sol',
+                 '-c', 'model_reasoning_effort="high"', '--ephemeral', '--skip-git-repo-check',
+                 '-s', 'read-only', '-o', str(out), '-'],
                 repo if inspect_repo and a['id'] != 'dispatch' else tmp, data=prompt, timeout=900)
+            if code:
+                raise ProviderError(classify(stdout, stderr, code), (stderr or stdout).strip()[-500:])
             answer = out.read_text()
     elif lane == 'kiro-cli':
         # STAGED, NOT ENABLED. This branch only runs when a task is manually routed to
         # kiro-cli, which the owner is deliberately not doing yet (no credit spend). The
         # argv below matches kiro-cli 2.37.0 (`chat --trust-all-tools --no-interactive
         # <prompt>` with the response on stdout); there is no `exec` subcommand and no
-        # output-file flag. Before enabling the lane, confirm the live binary behaviour
-        # and consider `--output-format stream-json` for machine-parseable events. See
-        # docs/fleet.md and .agents/tasks/kiro-cli-detect-and-fleet-safe-tasks.md.
-        answer = run([cfg['bin'], *cfg.get('args', []), prompt],
-                     repo if inspect_repo and a['id'] != 'dispatch' else '/',
-                     preserve=True, timeout=900)
+        # output-file flag. The example config in deploy/fleet-jarlaxle.json also passes
+        # `--output-format stream-json`, which turns stdout into ACP event lines so a
+        # failure classifies: reading the answer out of those events is still to be
+        # written, so the lane stays staged. See docs/fleet.md and
+        # .agents/tasks/kiro-cli-detect-and-fleet-safe-tasks.md.
+        stdout, stderr, code = provider_run([cfg['bin'], *cfg.get('args', []), prompt],
+                                            repo if inspect_repo and a['id'] != 'dispatch' else '/',
+                                            timeout=900)
+        if code:
+            raise ProviderError(classify(stdout, stderr, code), (stderr or stdout).strip()[-500:])
+        answer = stdout
     else:
         body = dict(model=provider, messages=[dict(role='user', content=prompt + '\n/no_think')],
                     stream=False, chat_template_kwargs={'enable_thinking': False})
@@ -162,6 +226,53 @@ class Cancelled(Exception):
     pass
 
 
+# The generation runs in a child process whose only channels back are an exit status and a
+# stderr tail, so the class the backoff ladder needs travels on a marker line rather than
+# being re-derived from a traceback.
+FAULT = 'sloth-provider-fault:'
+# Per-lane backoff after a provider failure: first window and ceiling in seconds. A spent
+# quota resets hours later, so retrying it in two minutes only burns the lane for days;
+# expired auth needs a human, so it does not double; transient keeps the historic cooldown.
+BACKOFF = {'quota_exhausted': (3600, 21600), 'auth_expired': (1800, 1800),
+           'rate_limited': (60, 900), 'transient': (120, 120)}
+# Classes where the lane itself cannot work, so it reports offline for the whole window and
+# eligible work falls through the capability ladder to a local lane instead of waiting.
+HELD = ('quota_exhausted', 'auth_expired')
+
+
+def lane_penalty(fleet, lane, kind, note, now=None):
+    now = time.monotonic() if now is None else now
+    first, ceiling = BACKOFF[kind]
+    previous = fleet.lane_state.get(lane) or {}
+    strikes = previous['strikes'] + 1 if previous.get('kind') == kind else 1
+    state = dict(kind=kind, note=note, strikes=strikes,
+                 until=now + min(first * 2 ** (strikes - 1), ceiling))
+    fleet.lane_state[lane] = state
+    if kind in HELD:
+        fleet.online[lane] = None
+    return state
+
+
+def lane_wait(fleet, lane, now=None):
+    # Remaining backoff, 0 when the lane may work again. An expired entry is kept so the
+    # next failure of the same kind doubles instead of restarting the ladder; a success
+    # drops it.
+    state = fleet.lane_state.get(lane)
+    return max(0.0, state['until'] - (time.monotonic() if now is None else now)) if state else 0.0
+
+
+def lane_badge(fleet, lane, now=None):
+    # The owner needs to tell "nothing to do" from "parked until the quota window resets",
+    # and a spent subscription from an expired login, since both look identical in a
+    # provider's own login status.
+    wait = lane_wait(fleet, lane, now)
+    if not wait:
+        return ''
+    kind = fleet.lane_state[lane]['kind']
+    label = kind.replace('_', ' ') + (' · needs login' if kind == 'auth_expired' else '')
+    return label + ' · retry in ' + (f'{int(wait // 60)}m' if wait >= 60 else f'{int(wait)}s')
+
+
 def leased_generation(fleet, lane, cfg, provider, attempt):
     job = json.dumps([str(fleet.home), lane, cfg, provider, attempt])
     with subprocess.Popen([sys.executable, '-m', 'sloth.fleet_service', 'generate'],
@@ -176,7 +287,12 @@ def leased_generation(fleet, lane, cfg, provider, attempt):
                 try:
                     out, err = child.communicate(job, timeout=1)
                     if child.returncode:
-                        raise ValueError(err.strip()[-500:])
+                        lines = err.strip()[-500:].splitlines()
+                        faults = [l[len(FAULT):] for l in lines if l.startswith(FAULT)]
+                        note = '\n'.join(l for l in lines if not l.startswith(FAULT)).strip()
+                        if faults:
+                            raise ProviderError(faults[-1], note)
+                        raise ValueError(note)
                     return json.loads(out)
                 except subprocess.TimeoutExpired:
                     job = None
@@ -197,25 +313,34 @@ def is_cancellation(fleet, lane, attempt, exc):
                 or (fleet.home / 'control-requests' / lane).exists())
 
 
-def attempt_worker(fleet, lane, cfg, provider, attempt, retry):
+def attempt_worker(fleet, lane, cfg, provider, attempt):
     try:
         result = leased_generation(fleet, lane, cfg, provider, attempt)
         with fleet.lock:
             if fleet.active.get(lane) != attempt:
                 raise Cancelled('Attempt superseded')
         fleet.finish(lane, attempt, result)
+        with fleet.lock:
+            fleet.lane_state.pop(lane, None)
     except Exception as exc:
         with fleet.lock:
             repo = fleet.repo(attempt['project'])
             note = str(exc)[-500:]
+            kind = exc.kind if isinstance(exc, ProviderError) else None
             if is_cancellation(fleet, lane, attempt, exc):
                 fleet.cancelled[lane] = note
                 fleet.release_attempt(repo, attempt['id'], note)
             else:
                 fleet.errors[lane] = note
-                fleet.feedback[attempt['project'], attempt['id']] = note
-                retry[provider] = time.monotonic() + 120
-                fleet.fail_attempt(repo, attempt['id'], 'failed', note)
+                lane_penalty(fleet, lane, kind or 'transient', note)
+                if kind in HELD:
+                    # The provider is out of quota or logged out. Nothing about the task
+                    # failed and the next prompt has nothing to learn, so the attempt goes
+                    # back for another lane or for the next window.
+                    fleet.release_attempt(repo, attempt['id'], note)
+                else:
+                    fleet.feedback[attempt['project'], attempt['id']] = note
+                    fleet.fail_attempt(repo, attempt['id'], kind or 'failed', note)
     finally:
         with fleet.lock:
             if fleet.active.get(lane) == attempt:
@@ -228,27 +353,29 @@ def quarantine_label(key, task, entry):
 
 
 def monitor(fleet, cfg, lane):
-    retry = {}
     while True:
         try:
             with fleet.lock:
                 fleet.apply_requests()
             provider = detect(lane, cfg)
             with fleet.lock:
-                if retry.get(provider, 0) > time.monotonic():
+                waiting = lane_wait(fleet, lane)
+                if waiting and fleet.lane_state[lane]['kind'] in HELD:
+                    # A login status and a model list cannot see a spent quota, so the
+                    # lane only looks healthy: report it offline for the whole window.
                     provider = None
                 if fleet.online.get(lane) != provider:
                     fleet.active.pop(lane, None)
                     if provider:
                         fleet.errors.pop(lane, None)
                 fleet.online[lane] = provider
-                if retry.get(provider, 0) <= time.monotonic():
+                if not waiting:
                     a = fleet.claim(lane)
                     if a:
                         fleet.errors.pop(lane, None)
                         fleet.cancelled.pop(lane, None)
                         threading.Thread(target=attempt_worker, daemon=True,
-                                         args=(fleet, lane, cfg, provider, a, retry)).start()
+                                         args=(fleet, lane, cfg, provider, a)).start()
         except Exception as exc:
             with fleet.lock:
                 fleet.online[lane] = None
@@ -286,6 +413,9 @@ def serve():
                     status = [fleet.online.get(lane) or 'unavailable', fleet.controls.get(lane, 'enabled')]
                     if not fleet.available(lane):
                         status.append('availability off')
+                    badge = lane_badge(fleet, lane)
+                    if badge:
+                        status.append(badge)
                     if a:
                         status.append(a['project'] + '/' + a['id'])
                     if fleet.errors.get(lane):
@@ -419,7 +549,11 @@ def serve():
 if __name__ == '__main__':
     if sys.argv[1:] == ['generate']:
         home, lane, cfg, provider, attempt = json.load(sys.stdin)
-        print(json.dumps(generate(Fleet(home), lane, cfg, provider, attempt)))
+        try:
+            print(json.dumps(generate(Fleet(home), lane, cfg, provider, attempt)))
+        except ProviderError as exc:
+            print(exc, file=sys.stderr)
+            sys.exit(FAULT + exc.kind)
     elif sys.argv[1:2] == ['control']:
         # Queue an out-of-process lane control request for the running coordinator
         # (used by deploy/sloth-laptop-available to flip the laptop lane offline/enabled

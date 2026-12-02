@@ -110,6 +110,7 @@ class Fleet:
         self.errors = {}
         self.feedback = {}
         self.cancelled = {}
+        self.lane_state = {}
 
     def available(self, lane):
         flag = GATED.get(lane)
