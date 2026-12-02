@@ -1,9 +1,20 @@
 [Unit]
-Description=Sloth laptop Qwen endpoint
+Description=Sloth laptop Qwen3.8-Flash-Next endpoint (BigMoeOnEdge)
 
 [Service]
-Environment=OLLAMA_HOST=127.0.0.1:11434
-ExecStart=/usr/bin/ollama serve
+# Port 11434 is deliberate: deploy/sloth-fleet-link.service reverse-forwards jarlaxle's
+# 127.0.0.1:18879 to this laptop's 127.0.0.1:11434, so the fleet's laptop lane resolves
+# here, and the previous occupant of that port (the laptop's existing local model server)
+# must be stopped before this unit starts.
+# -m names the first shard only; the engine finds the second itself.
+# UNVERIFIED: the model id this server advertises at /v1/models is derived from
+# BigMoeOnEdge source as basename(model_path), i.e.
+# Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf, and has never been confirmed
+# against a running server. Check it with `curl http://127.0.0.1:11434/v1/models` and fix
+# the laptop lane's `model` in the fleet config before trusting the lane.
+WorkingDirectory=/home/aiden/Projects/strata-test/runtime/bmoe-cli-v0.47.2-linux-x86_64
+Environment=LD_LIBRARY_PATH=/home/aiden/Projects/strata-test/runtime/bmoe-cli-v0.47.2-linux-x86_64
+ExecStart=/home/aiden/Projects/strata-test/runtime/bmoe-cli-v0.47.2-linux-x86_64/bmoe-server --host 127.0.0.1 --port 11434 --chat-only --auto -m /home/aiden/Projects/strata-test/models/bmoe/flash-next-iq2/IQ2_XS/Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf -c 4096 --device-list CUDA0 --cache-floor-mb 3072 --cache-ceil-mb 4096 --cache-type-k f16 --cache-type-v f16 --n-expert-used 0
 Restart=on-failure
 
 [Install]

@@ -3,6 +3,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -13,17 +14,20 @@ from sloth import fleet
 
 
 @contextlib.contextmanager
-def stubbed():
+def stubbed(calls=None):
     """Stub the openspec and podman calls the way every fleet test does, keeping real git."""
     real = fleet.run
     def command(args, cwd, **kw):
-        if args[0] not in ('openspec', 'podman'):
-            return real(args, cwd, **kw)
+        if args[0] in (fleet.OPENSPEC, 'podman'):
+            if calls is not None:
+                calls.append(args)
+            return
+        return real(args, cwd, **kw)
     with patch.object(fleet, 'run', command), patch.dict('os.environ', SLOTH_CHECK_IMAGE='test'):
         yield
 
 
-def planned(f, tasks):
+def planned(f, tasks, calls=None):
     """Drive a fresh project through both review gates so `tasks` are claimable."""
     f.create('demo', 'demo')
     repo = f.repo('demo')
@@ -34,7 +38,7 @@ def planned(f, tasks):
     del f.active['subscription']
     f.approve(repo, *f.review(repo)[:2])
     planner = f.claim('subscription')
-    with stubbed():
+    with stubbed(calls):
         f.finish('subscription', planner, dict(tasks=tasks, spec='spec', proposal='p', design='d'))
     del f.active['subscription']
     f.approve(repo, *f.review(repo)[:2])
@@ -833,3 +837,64 @@ class FleetTests(unittest.TestCase):
             self.assertIn(image, captured['prompt'])
             for phrase in ('no network access', 'read-only'):
                 self.assertIn(phrase, captured['prompt'])
+
+    def test_running_commit_prefers_git_then_the_recorded_sha(self):
+        from sloth import fleet_service
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'app'
+            root.mkdir()
+            fleet.run(['git', 'init', '-b', 'main'], root)
+            (root / 'README.md').write_text('app')
+            fleet.run(['git', 'add', '.'], root)
+            fleet.run(['git', '-c', 'user.name=Test', '-c', 'user.email=test@localhost',
+                       'commit', '-m', 'Deployed'], root)
+            sha = fleet.run(['git', 'rev-parse', '--short', 'HEAD'], root)
+            self.assertEqual(fleet.running_commit(root), sha)
+            # A deployment that was edited in place is not the commit it claims to be.
+            (root / 'README.md').write_text('hand edited')
+            self.assertEqual(fleet.running_commit(root), sha + '-dirty')
+            # A hand-copied tree has no git metadata, so the sha sloth-deploy recorded is
+            # what the dashboard reports; with neither, the drift is simply unknown.
+            plain = Path(tmp) / 'copied'
+            plain.mkdir()
+            (plain / '.sloth-commit').write_text('0123456789abcdef\n')
+            self.assertEqual(fleet.running_commit(plain), '0123456789abcdef')
+            (plain / '.sloth-commit').unlink()
+            self.assertEqual(fleet.running_commit(plain), 'unknown')
+        # Every dashboard page carries the running commit, so a stale deployment shows.
+        self.assertIn('commit ' + fleet.running_commit(), fleet_service.commit_banner())
+
+    def test_openspec_binary_is_configurable(self):
+        from sloth import fleet_service
+        binary = '/opt/openspec/bin/openspec'
+        # The unit's non-interactive PATH need not contain ~/.local/bin, which would break
+        # the whole planning path, so the binary comes from the environment.
+        probe = subprocess.run([sys.executable, '-c', 'import sloth.fleet; print(sloth.fleet.OPENSPEC)'],
+                               cwd=Path(__file__).resolve().parent.parent, text=True,
+                               capture_output=True, env={**os.environ, 'SLOTH_OPENSPEC': binary})
+        self.assertEqual(probe.stdout.strip(), binary)
+        calls = []
+        with tempfile.TemporaryDirectory() as tmp, patch.object(fleet, 'OPENSPEC', binary):
+            f = fleet.Fleet(tmp)
+            repo = planned(f, [dict(title='Make a', floor=1, deps=[], read=[], edit=['a'],
+                                    check=['true'])], calls)
+            # Both call sites honour it: the plan commit validates the generated change,
+            self.assertIn([binary, 'validate', 'initial-project', '--strict', '--no-interactive'],
+                          calls)
+            seen = []
+            def service_run(args, cwd, **kw):
+                seen.append(args)
+                return json.dumps({'template': 'guide'})
+            def codex_run(args, cwd, **kw):
+                Path(args[args.index('-o') + 1]).write_text('{"question": "Which store?"}')
+                return '', '', 0
+            attempt = dict(f.claim('subscription'), id='plan', task=None)
+            (repo / 'EXPLORATION.md').write_text('Options and tradeoffs')
+            with patch.object(fleet_service, 'OPENSPEC', binary), \
+                 patch.object(fleet_service, 'run', service_run), \
+                 patch.object(fleet_service, 'provider_run', codex_run), \
+                 patch.dict('os.environ', SLOTH_CHECK_IMAGE='test'):
+                fleet_service.generate(f, 'subscription', {}, 'gpt-6.2-sol', attempt)
+            # and the plan prompt collects the OpenSpec templates.
+            self.assertTrue(seen)
+            self.assertTrue(all(args[0] == binary for args in seen))

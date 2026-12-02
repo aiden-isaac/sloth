@@ -35,6 +35,10 @@ def write(path, data):
 
 
 CHANGE = Path('openspec/changes/initial-project')
+# The coordinator unit runs with a non-interactive PATH that need not contain the
+# directory OpenSpec was installed into, and the whole planning path dies without it, so
+# the binary can be named absolutely.
+OPENSPEC = os.environ.get('SLOTH_OPENSPEC', 'openspec')
 LANES = ('laptop', 'jarlaxle', 'subscription')
 # Lanes gated on an explicit availability signal the owner pushes into the fleet home.
 # The laptop writes its flag over the existing SSH link; absence means unavailable.
@@ -57,6 +61,24 @@ Put objective checks in the plan, anticipate files created by predecessors."""
 
 def plan_prompt(image):
     return PLAN.format(image=image)
+
+
+def running_commit(root=None):
+    # Deployment is a checkout of this repository at an explicit commit, so the code the
+    # service is actually running is readable from the package's own directory and a
+    # dashboard reader can see at a glance when the deployment has drifted from the repo.
+    # A tree that was hand-copied rather than checked out has no git metadata, so the sha
+    # deploy/sloth-deploy recorded is the fallback.
+    root = Path(root) if root else Path(__file__).resolve().parent.parent
+    try:
+        sha = run(['git', 'rev-parse', '--short', 'HEAD'], root, timeout=10)
+        return sha + ('-dirty' if run(['git', 'status', '--porcelain'], root, timeout=10) else '')
+    except (ValueError, OSError, subprocess.SubprocessError):
+        pass
+    try:
+        return (root / '.sloth-commit').read_text().strip()[:40] or 'unknown'
+    except OSError:
+        return 'unknown'
 
 
 def import_checklist(repo):
@@ -423,7 +445,7 @@ class Fleet:
 
     def gc_attempts(self):
         # Reap stale .attempts/<token> worktrees left by interrupted/failed acceptance
-        # checks so a 24/7 run does not leak disk. Only worktrees git itself lists and
+        # checks so a 24/7 run reclaims them rather than accumulating them. Only worktrees git itself lists and
         # that no active attempt references are removed, through git's own worktree
         # machinery (remove + prune) so the repo metadata stays consistent; the live
         # project repos are never touched. Runs on startup and then on a timer, so a
@@ -557,7 +579,7 @@ class Fleet:
             (target / 'tasks.md').write_text('## Implementation\n' + ''.join(
                 f"- [ ] 1.{i} {t['title']}\n" for i, t in enumerate(tasks, 1)))
             write(target / 'fleet.json', tasks)
-            run(['openspec', 'validate', 'initial-project', '--strict', '--no-interactive'], wt)
+            run([OPENSPEC, 'validate', 'initial-project', '--strict', '--no-interactive'], wt)
             self.clean_scratch(wt)
         elif 'files' in result:
             files = result['files']

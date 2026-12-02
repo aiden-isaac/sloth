@@ -9,7 +9,8 @@
     "key_file": "~/moe-model-archive/server-data/api-key",
     "json_schema": false
   },
-  "laptop": {"url": "http://127.0.0.1:18879/v1", "model": "qwen3:8b", "json_schema": true},
+  "laptop": {"url": "http://127.0.0.1:18879/v1", "model": "Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf", "json_schema": true},
+  "laptop_model_unverified": "The laptop model id is the basename of the -m shard in deploy/sloth-laptop-model.service, derived from BigMoeOnEdge source (basename(model_path) is what /v1/models advertises) and UNVERIFIED against a running server. Confirm with `curl http://127.0.0.1:11434/v1/models` on the laptop before trusting the lane; until then a mismatch simply reports the lane offline. The url stays on 127.0.0.1:18879 because jarlaxle probes its own loopback, reverse-forwarded to the laptop's 11434.",
   "kiro-cli": {"bin": "/home/aiden/.local/bin/kiro-cli", "args": ["chat", "--trust-all-tools", "--no-interactive", "--output-format", "stream-json"], "probe": ["whoami"]},
   "gc_interval": 3600,
   "projects": {

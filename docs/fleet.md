@@ -1,6 +1,6 @@
 # Hosted fleet
 
-Open http://127.0.0.1:8879 on the laptop. The SSH user service forwards this address to the coordinator on Jarlaxle and forwards the laptop Ollama API in the opposite direction. The dashboard username is `sloth`. Retrieve the password with `ssh jarlaxle 'cat ~/.local/share/sloth-fleet/password'`. The Cloudflare connectors on Artemis and Athrogate use `http://100.76.10.127:8879` as their origin. The Tailscale listener accepts connections from their configured IPs. Keep HTTPS enabled at the public hostname.
+Open http://127.0.0.1:8879 on the laptop. The SSH user service forwards this address to the coordinator on Jarlaxle and forwards the laptop model API in the opposite direction. The dashboard username is `sloth`. Retrieve the password with `ssh jarlaxle 'cat ~/.local/share/sloth-fleet/password'`. The Cloudflare connectors on Artemis and Athrogate use `http://100.76.10.127:8879` as their origin. The Tailscale listener accepts connections from their configured IPs. Keep HTTPS enabled at the public hostname. Every page reports the commit the service is running, so a deployment that has drifted from the repository is visible without logging in to Jarlaxle.
 
 Enter a project slug and brief. Sol first writes an exploration. Refresh the dashboard to read it and select **Generate proposal** when ready. Sol uses the reviewed exploration and OpenSpec templates to draft the proposal, design, specification and task list. Review these and the execution manifest, then select **Approve proposal and start queue**. Both review gates survive restarts. Editing the proposal or task definition requires fresh approval. Sol can also ask clarification questions during planning. Inspect the integrated Git history under `~/.local/share/sloth-fleet/projects/<slug>` on Jarlaxle. Each hosted project starts with a new repository. The existing terminal workflow handles previously reviewed changes.
 
@@ -63,6 +63,12 @@ Consecutive failures of the same class on the same lane double the window up to 
 
 `quota_exhausted` and `auth_expired` mean the lane itself cannot work, so it reports offline for the whole window even though `codex login status` keeps answering happily with zero quota left. Eligible work then falls through the capability ladder: a floor-1 or floor-2 task parked by a quota-exhausted subscription is claimed by Jarlaxle or the laptop on an unchanged attempt count. A floor-3 task has no local fallback by design — nothing below the subscription meets its floor — so it is parked until the window expires or until you assign it to the kiro-cli override lane. Neither class consumes an attempt, because nothing about the task failed. `rate_limited` and `transient` do consume one and do teach the next prompt, since from the harness's side they are indistinguishable from the attempt having gone wrong.
 
+## The laptop model
+
+`deploy/sloth-laptop-model.service` serves Qwen3.8-Flash-Next (IQ2_XS) from BigMoeOnEdge's `bmoe-server` on `127.0.0.1:11434`, with a 4096-token context on `CUDA0` and `--chat-only`, which is why the laptop lane is an oracle rather than an agent. Port 11434 is not arbitrary: `deploy/sloth-fleet-link.service` reverse-forwards Jarlaxle's `127.0.0.1:18879` to the laptop's `127.0.0.1:11434`, so the laptop lane's `url` stays on `127.0.0.1:18879` — the coordinator probes its own loopback — and only the `model` names the laptop's model. Whatever else holds port 11434 has to be stopped before the unit starts.
+
+The model id the fleet config names, `Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf`, is **unverified**. It is derived from BigMoeOnEdge's source, where `/v1/models` advertises `basename(model_path)` and `-m` is given the first shard; no running server has ever confirmed it. Confirm it with `curl http://127.0.0.1:11434/v1/models` on the laptop and correct `laptop.model` in the fleet-home `config.json` if it differs. Until then nothing is at risk: the ten-second probe only reports a lane online when the configured id appears in `/v1/models`, so a wrong id reads as offline rather than as a lane that accepts work it cannot do, and the availability flag keeps the lane withdrawn besides.
+
 ## Laptop availability gate
 
 The laptop lane answers its model probe only part of the time, so a reachable endpoint alone must not pull work onto a machine you are actively using. The coordinator gates the laptop lane on an explicit availability signal in addition to the ten-second endpoint probe. The signal is a flag file `laptop.available` in the fleet home. While the flag is absent the coordinator treats the lane as unavailable for new work and never claims a task for it, even when the endpoint answers. The dashboard shows `availability off` next to a withdrawn lane. Only the laptop lane is gated; Jarlaxle and the subscription stay always available.
@@ -76,6 +82,22 @@ bind = SUPER SHIFT, A, exec, ~/.local/bin/sloth-laptop-available toggle
 ```
 
 Use `sloth-laptop-available on` or `off` for an explicit state. A desktop notification and stdout line report the resulting state.
+
+## Deployment
+
+The coordinator runs out of `~/.local/share/sloth-fleet/app` on Jarlaxle, and that directory is a clone of `https://github.com/aiden-isaac/sloth.git` checked out at one explicit commit. A deployment is `deploy/sloth-deploy <commit-ish>`, run on Jarlaxle: it fetches `origin`, checks the resolved commit out detached, writes the sha to `app/.sloth-commit` and restarts the `sloth-fleet` user unit. It refuses to run when the app directory is not a git repository, which is the one-time conversion that must happen first:
+
+```sh
+ssh jarlaxle
+mv ~/.local/share/sloth-fleet/app ~/.local/share/sloth-fleet/app.bak
+git clone https://github.com/aiden-isaac/sloth.git ~/.local/share/sloth-fleet/app
+```
+
+The fleet home itself (`config.json`, `password`, `projects/`, `imports/`, the availability flag) is outside `app/`, so replacing the checkout keeps the state. Nothing is built: the package is stdlib-only and the unit runs `python3 -m sloth.fleet_service` from that directory.
+
+The dashboard header reports the running commit, preferring `git rev-parse --short HEAD` in the checkout — with a `-dirty` suffix when the working tree has been edited in place — and falling back to the recorded `.sloth-commit`, then to `unknown`. A hand copy of the package is what once left the service running a months-old snapshot while the repository moved on, and this is how that becomes visible.
+
+The unit's `Environment=` block supplies what a non-interactive systemd environment does not: `SLOTH_FLEET_HOME`, the fallback `SLOTH_CHECK_IMAGE`, and `SLOTH_OPENSPEC`. The last one names the OpenSpec binary (`openspec` by default) and is pinned to an absolute `%h/.local/bin/openspec`, because the whole planning path shells out to it — `openspec new change` and `openspec instructions` to build the plan prompt, `openspec validate --strict` to accept the generated change — and `~/.local/bin` need not be on the unit's `PATH`. Check it in the environment the unit actually uses, not in a login shell: `systemd-run --user --pipe --wait openspec --version`.
 
 Deployment unit files and the endpoint configuration are under `deploy/`. The server reads `config.json` and `password` in its fleet home. Endpoint API keys stay in their existing host-side key files.
 

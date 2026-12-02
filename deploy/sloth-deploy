@@ -1,0 +1,37 @@
+#!/bin/sh
+# Deploy a specific commit of sloth to the coordinator. Run this ON jarlaxle.
+#
+# The app directory is a clone of origin, so a deployment is a fetch and a detached
+# checkout of one explicit commit rather than a hand copy of whatever the laptop happened
+# to have. The resolved sha is written to .sloth-commit so the dashboard can report the
+# running code even when git metadata is unreadable, which makes repo-vs-deployment drift
+# visible instead of silent.
+#
+# Usage: sloth-deploy <commit-ish>            (a branch, tag or sha known to origin)
+#
+# Config via environment:
+#   SLOTH_APP_DIR  the coordinator checkout  (default: ~/.local/share/sloth-fleet/app)
+#   SLOTH_UNIT     systemd --user unit       (default: sloth-fleet)
+set -eu
+
+ref="${1:-}"
+app="${SLOTH_APP_DIR:-$HOME/.local/share/sloth-fleet/app}"
+unit="${SLOTH_UNIT:-sloth-fleet}"
+
+if [ -z "$ref" ]; then
+  echo "usage: sloth-deploy <commit-ish>" >&2
+  exit 2
+fi
+if ! git -C "$app" rev-parse --git-dir >/dev/null 2>&1; then
+  echo "sloth-deploy: ${app} is not a git repository." >&2
+  echo "Convert the hand-copied directory once:" >&2
+  echo "  mv ${app} ${app}.bak && git clone https://github.com/aiden-isaac/sloth.git ${app}" >&2
+  exit 1
+fi
+
+git -C "$app" fetch origin
+sha="$(git -C "$app" rev-parse --verify "$ref^{commit}")"
+git -C "$app" checkout --detach "$sha"
+printf '%s\n' "$sha" > "$app/.sloth-commit"
+systemctl --user restart "$unit"
+echo "deployed $(git -C "$app" rev-parse --short "$sha") ($sha)"

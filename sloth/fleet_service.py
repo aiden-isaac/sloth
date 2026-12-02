@@ -17,8 +17,8 @@ import time
 import urllib.request
 from urllib.parse import parse_qs
 
-from .fleet import (ATTEMPT_CAP, Fleet, LANES, ALL_LANES, MANUAL_LANES, Superseded,
-                    import_checklist, plan_prompt, run)
+from .fleet import (ATTEMPT_CAP, Fleet, LANES, ALL_LANES, MANUAL_LANES, OPENSPEC, Superseded,
+                    import_checklist, plan_prompt, run, running_commit)
 
 
 def endpoint(cfg, route, body=None):
@@ -140,10 +140,10 @@ def generate(fleet, lane, cfg, provider, a):
                   'field if clarification is essential. Project brief:\n' + brief)
     elif a['id'] == 'plan':
         with tempfile.TemporaryDirectory() as tmp:
-            run(['openspec', 'new', 'change', 'initial-project'], tmp)
+            run([OPENSPEC, 'new', 'change', 'initial-project'], tmp)
             templates = {}
             for kind in ('proposal', 'design', 'specs', 'tasks'):
-                guide = json.loads(run(['openspec', 'instructions', kind, '--change',
+                guide = json.loads(run([OPENSPEC, 'instructions', kind, '--change',
                                         'initial-project', '--json'], tmp))
                 templates[kind] = guide['template']
         prompt = (plan_prompt(fleet.check_image(a['project']))
@@ -314,6 +314,12 @@ def lane_badge(fleet, lane, now=None):
     kind = fleet.lane_state[lane]['kind']
     label = kind.replace('_', ' ') + (' · needs login' if kind == 'auth_expired' else '')
     return label + ' · retry in ' + (f'{int(wait // 60)}m' if wait >= 60 else f'{int(wait)}s')
+
+
+def commit_banner():
+    # Deployment used to be a hand copy, which silently left the service running a months
+    # old snapshot of the repository, so the running commit is on every page.
+    return '<p>commit ' + html.escape(running_commit()) + '</p>'
 
 
 def leased_generation(fleet, lane, cfg, provider, attempt):
@@ -548,7 +554,7 @@ def serve():
             page = ('<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width">'
                     '<title>Sloth fleet</title><style>body{max-width:52rem;margin:2rem auto;padding:1rem;'
                     'font:1rem system-ui}pre{white-space:pre-wrap;overflow-wrap:anywhere}input,textarea,select,button{font:inherit}textarea{display:block;width:95%}</style>'
-                    '<h1>Sloth fleet</h1>' + ''.join(rows) + '<h2>New project</h2>' + form
+                    '<h1>Sloth fleet</h1>' + commit_banner() + ''.join(rows) + '<h2>New project</h2>' + form
                     + '<label>Project slug <input name="project" required></label><label>Brief'
                     '<textarea name="brief" required></textarea></label><button>Queue project</button></form>')
             self.send_response(200)
