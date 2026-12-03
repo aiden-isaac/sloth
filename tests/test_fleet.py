@@ -388,6 +388,12 @@ class FleetTests(unittest.TestCase):
             with patch.object(f, 'gc_attempts', unreadable):
                 fleet_service.sweep_attempts(f)
             self.assertIn('worktree metadata unreadable', f.gc_errors['sweep'])
+            # Both failures are on the dashboard: a project that silently stopped being
+            # swept would pile up worktrees on a host that never reboots.
+            row = fleet_service.sweep_label('broken', f.gc_errors['broken'])
+            self.assertIn('attempt sweep failed · broken · ', row)
+            self.assertIn('&#x27;', fleet_service.sweep_label('broken', "git: 'worktree'"))
+            self.assertNotIn("'worktree'", fleet_service.sweep_label('broken', "git: 'worktree'"))
 
     def test_attempt_ledger_caps_failures_and_survives_restart(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -784,7 +790,7 @@ class FleetTests(unittest.TestCase):
             self.assertNotIn('elsewhere.py', tracked)
             self.assertNotIn('b', tracked.splitlines())
 
-    def test_agentic_attempt_without_a_diff_fails_instead_of_ticking_the_box(self):
+    def test_attempt_without_a_diff_fails_instead_of_ticking_the_box(self):
         from sloth import fleet_service
         # A frontier lane reports only that it ran, so an exit-zero run that wrote nothing
         # would otherwise reach the acceptance check with an unchanged tree, and a check
@@ -810,13 +816,18 @@ class FleetTests(unittest.TestCase):
             self.assertNotIn('Implement 1.1', log)
 
         with tempfile.TemporaryDirectory() as tmp:
-            # Verification-only work from an imported checklist declares no edit paths, so
+            # An oracle lane is held to the same proof, which is where the gap was: an
+            # imported checklist lets a local lane answer {"files": {}} for a task that
+            # declares real edit paths, and byte-identical content lands the same empty
+            # diff. Verification-only work from that checklist declares no edit paths, so
             # an empty diff is the expected result there and still accepts.
             root = Path(tmp)
             source = root / 'imports/demo'
             change = source / 'openspec/changes/active'
             change.mkdir(parents=True)
-            (change / 'tasks.md').write_text('- [ ] 7.2 Verify the existing work')
+            (change / 'tasks.md').write_text('- [ ] 7.1 Rewrite the module\n'
+                                             '- [ ] 7.2 Verify the existing work\n')
+            (source / 'a').write_text('ok')
             fleet.run(['git', 'init', '-b', 'main'], source)
             fleet.run(['git', 'add', '.'], source)
             fleet.run(['git', '-c', 'user.name=Test', '-c', 'user.email=test@localhost',
@@ -827,17 +838,77 @@ class FleetTests(unittest.TestCase):
             f.online['subscription'] = True
             dispatch = f.claim('subscription')
             f.finish('subscription', dispatch, {'tasks': [
+                dict(id='7.1', floor=1, deps=[], read=[], edit=['a'], check=['true'],
+                     evidence='The module is a stub'),
                 dict(id='7.2', floor=3, deps=[], read=[], edit=[], check=['true'],
                      evidence='Inspect tests')]})
             del f.active['subscription']
             f.approve(repo, *f.review(repo)[:2])
+            f.online['laptop'] = True
+            (f.home / fleet.GATED['laptop']).touch()
+            oracle = f.claim('laptop')
+            self.assertEqual(oracle['id'], '7.1')
+            for files in ({}, {'a': 'ok'}):
+                with self.subTest(files=files), stubbed(), self.assertRaises(ValueError) as caught:
+                    f.finish('laptop', oracle, {'files': files})
+                self.assertIn('wrote nothing in the declared edit scope', str(caught.exception))
+            self.assertNotIn('- [x] 7.1', fleet.import_checklist(repo).read_text())
+            log = fleet.run(['git', 'log', '--oneline'], repo)
+            self.assertNotIn('Accept 7.1', log)
+            self.assertNotIn('Implement 7.1', log)
+            # Real content from the same lane accepts, so the guard costs a working oracle
+            # nothing.
+            with stubbed():
+                f.finish('laptop', oracle, {'files': {'a': 'rewritten'}})
+            self.assertIn('- [x] 7.1', fleet.import_checklist(repo).read_text())
+            self.assertEqual(fleet.run(['git', 'show', 'HEAD:a'], repo), 'rewritten')
             work = f.claim('subscription')
+            self.assertEqual(work['id'], '7.2')
             with patch.object(fleet_service, 'provider_run', idle):
                 result = fleet_service.generate(f, 'subscription', {}, 'gpt-6.2-sol', work)
             with stubbed():
                 f.finish('subscription', work, result)
             self.assertIn('- [x] 7.2', fleet.import_checklist(repo).read_text())
             self.assertEqual(f.attempt_state(repo), {})
+
+    def test_lease_expiry_penalises_the_lane_without_poisoning_the_next_prompt(self):
+        from sloth import fleet_service
+        with tempfile.TemporaryDirectory() as tmp:
+            f = fleet.Fleet(tmp)
+            repo = planned(f, [dict(title='Make a', floor=1, deps=[], read=[], edit=['a'],
+                                    check=['true'])])
+            attempt = f.claim('laptop')
+            # A generation that spends its whole lease is killed and classified. The lease
+            # is zero here, so the real child process is started and SIGKILLed before it
+            # is ever handed a job: no model is called and no endpoint is touched.
+            with patch.object(fleet_service, 'LEASE', 0), \
+                 self.assertRaises(fleet_service.ProviderError) as caught:
+                fleet_service.leased_generation(f, 'laptop', {}, 'flash', attempt)
+            self.assertEqual(caught.exception.kind, 'lease_expired')
+            def expired(*a, **kw):
+                raise fleet_service.ProviderError('lease_expired',
+                                                  'Generation lease timed out after 930s')
+            with patch.object(fleet_service, 'leased_generation', expired):
+                fleet_service.attempt_worker(f, 'laptop', {}, 'flash', attempt)
+            # The lane ran out of time rather than the work being wrong, so the next prompt
+            # is told nothing and the lane cools down instead.
+            self.assertEqual(f.feedback, {})
+            self.assertEqual(f.lane_state['laptop']['kind'], 'lease_expired')
+            self.assertGreater(f.lane_state['laptop']['until'], time.monotonic())
+            entry = f.attempt_state(repo)['1.1']
+            self.assertEqual((entry['count'], entry['kind']), (1, 'lease_expired'))
+            # The attempt is still consumed, so a task too large for the window ends
+            # quarantined for the owner to split rather than retried forever, and the row
+            # names the capacity reason.
+            again = f.claim('laptop')
+            with patch.object(fleet_service, 'leased_generation', expired):
+                fleet_service.attempt_worker(f, 'laptop', {}, 'flash', again)
+            entry = f.attempt_state(repo)['1.1']
+            self.assertTrue(entry['quarantined'])
+            self.assertEqual(f.feedback, {})
+            self.assertIn('quarantined · lease_expired',
+                          fleet_service.quarantine_label('1.1', {'title': 'Make a'}, entry))
+            self.assertIsNone(f.claim('laptop'))
 
     def test_per_project_check_image_reaches_podman_and_the_prompts(self):
         from sloth import fleet_service
@@ -923,6 +994,61 @@ class FleetTests(unittest.TestCase):
             self.assertEqual(fleet.running_commit(plain), 'unknown')
         # Every dashboard page carries the running commit, so a stale deployment shows.
         self.assertIn('commit ' + fleet.running_commit(), fleet_service.commit_banner())
+
+    def test_deploy_script_resolves_a_branch_through_origin(self):
+        script = Path(__file__).resolve().parents[1] / 'deploy' / 'sloth-deploy'
+        commit = ['git', '-c', 'user.name=Test', '-c', 'user.email=test@localhost', 'commit', '-m']
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / 'bin'
+            bin_dir.mkdir()
+            calls = root / 'systemctl.log'
+            (bin_dir / 'systemctl').write_text('#!/usr/bin/env bash\n'
+                                               f'echo "$@" >> {calls}\n')
+            (bin_dir / 'systemctl').chmod(0o755)
+            origin = root / 'origin'
+            origin.mkdir()
+            fleet.run(['git', 'init', '-b', 'main'], origin)
+            (origin / 'README.md').write_text('first')
+            fleet.run(['git', 'add', '.'], origin)
+            fleet.run([*commit, 'First'], origin)
+            first = fleet.run(['git', 'rev-parse', 'HEAD'], origin)
+            fleet.run(['git', 'tag', 'v1'], origin)
+            app = root / 'app'
+            fleet.run(['git', 'clone', str(origin), str(app)], root)
+            # The branch moves on origin after the clone, which is the whole point: a
+            # fetch leaves the clone's own `main` where it was, so resolving the plain
+            # name would redeploy the commit the clone was made from.
+            (origin / 'README.md').write_text('second')
+            fleet.run(['git', 'add', '.'], origin)
+            fleet.run([*commit, 'Second'], origin)
+            second = fleet.run(['git', 'rev-parse', 'HEAD'], origin)
+            env = dict(os.environ, PATH=f'{bin_dir}:{os.environ["PATH"]}',
+                       SLOTH_APP_DIR=str(app))
+
+            def deploy(ref):
+                return subprocess.run([str(script), ref], env=env, capture_output=True, text=True)
+
+            self.assertEqual(deploy('main').returncode, 0)
+            self.assertEqual((app / '.sloth-commit').read_text().strip(), second)
+            self.assertEqual(fleet.run(['git', 'rev-parse', 'HEAD'], app), second)
+            self.assertIn('restart sloth-fleet', calls.read_text())
+            # A tag or a sha has no origin/ prefix and resolves directly.
+            self.assertEqual(deploy('v1').returncode, 0)
+            self.assertEqual((app / '.sloth-commit').read_text().strip(), first)
+            self.assertEqual(deploy(second).returncode, 0)
+            self.assertEqual((app / '.sloth-commit').read_text().strip(), second)
+            # A ref origin has never heard of deploys nothing at all.
+            unknown = deploy('no-such-branch')
+            self.assertNotEqual(unknown.returncode, 0)
+            self.assertEqual((app / '.sloth-commit').read_text().strip(), second)
+            # And a hand-copied directory is refused with the conversion to run first.
+            plain = root / 'copied'
+            plain.mkdir()
+            refused = subprocess.run([str(script), 'main'], text=True, capture_output=True,
+                                     env=dict(env, SLOTH_APP_DIR=str(plain)))
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn('git clone', refused.stderr)
 
     def test_openspec_binary_is_configurable(self):
         from sloth import fleet_service

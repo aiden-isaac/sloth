@@ -589,7 +589,7 @@ class Fleet:
             self.clean_scratch(wt)
         elif 'files' in result:
             files = result['files']
-            if (not files and not checklist) or not set(files) <= set(a['task']['edit']):
+            if not set(files) <= set(a['task']['edit']):
                 raise ValueError('Result outside assigned edit scope')
             for name, content in files.items():
                 path = task_path(wt, name)
@@ -602,14 +602,17 @@ class Fleet:
             # returned files were just written into it, so from here on both are the same
             # diff and are held to the same declared scope.
             changed = self.scope_diff(wt, a['task'], a['base'])
-            # An agentic lane reports only that it ran, so an empty diff is the one thing
-            # that proves it wrote nothing: without this the acceptance check would run
-            # against the unchanged rebased tree, and a check that passes there - a weak
-            # planner-invented check, or work a predecessor already landed - would tick
-            # the checkbox and release the dependents with nothing written. A task that
-            # declares no edit paths is verification-only work from an imported
-            # checklist, where an empty diff is the expected result.
-            if result.get('edited') and a['task']['edit'] and not changed:
+            # The diff is the only evidence that an attempt wrote anything at all, on
+            # either half of the posture: an agentic lane reports no more than that it
+            # ran, and an oracle lane can return an empty or byte-identical `files`
+            # object - which the laptop schema and an imported checklist both permit.
+            # Without this the acceptance check would run against the unchanged rebased
+            # tree, and a check that passes there - a weak planner-invented check, or work
+            # a predecessor already landed - would tick the checkbox and release the
+            # dependents with nothing written. A task that declares no edit paths is
+            # verification-only work from an imported checklist, where an empty diff is
+            # the expected result.
+            if a['task']['edit'] and not changed:
                 raise ValueError('Model wrote nothing in the declared edit scope')
             if run(['git', 'status', '--porcelain'], wt):
                 self.commit(wt, 'Implement ' + a['id'])

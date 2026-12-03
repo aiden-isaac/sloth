@@ -30,7 +30,12 @@ if ! git -C "$app" rev-parse --git-dir >/dev/null 2>&1; then
 fi
 
 git -C "$app" fetch origin
-sha="$(git -C "$app" rev-parse --verify "$ref^{commit}")"
+# A fetch updates refs/remotes/origin/* and never moves the local branch the clone
+# created, and the checkout stays permanently detached, so a branch name has to be
+# resolved through origin or `sloth-deploy main` would silently redeploy the clone-time
+# commit. A tag or a sha has no origin/ prefix and falls through to the plain ref.
+sha="$(git -C "$app" rev-parse --verify "origin/$ref^{commit}" 2>/dev/null \
+  || git -C "$app" rev-parse --verify "$ref^{commit}")"
 git -C "$app" checkout --detach "$sha"
 printf '%s\n' "$sha" > "$app/.sloth-commit"
 systemctl --user restart "$unit"

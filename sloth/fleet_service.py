@@ -242,7 +242,8 @@ def generate(fleet, lane, cfg, provider, a):
         if cfg.get('json_schema', lane == 'laptop'):
             paths = {path: {'type': 'string'} for path in a['task']['edit']}
             schema = {'type': 'object', 'required': ['files'], 'properties': {
-                'files': {'type': 'object', 'properties': paths, 'minProperties': 0 if checklist else 1,
+                'files': {'type': 'object', 'properties': paths,
+                          'minProperties': 1 if a['task']['edit'] else 0,
                           'additionalProperties': False}}, 'additionalProperties': False}
             body['response_format'] = {'type': 'json_schema', 'json_schema': {
                 'name': 'edited_files', 'schema': schema}}
@@ -280,10 +281,20 @@ FAULT = 'sloth-provider-fault:'
 # quota resets hours later, so retrying it in two minutes only burns the lane for days;
 # expired auth needs a human, so it does not double; transient keeps the historic cooldown.
 BACKOFF = {'quota_exhausted': (3600, 21600), 'auth_expired': (1800, 1800),
-           'rate_limited': (60, 900), 'transient': (120, 120)}
+           'rate_limited': (60, 900), 'transient': (120, 120),
+           'lease_expired': (120, 120)}
+# How long one generation may run before the lease is revoked and the process group is
+# killed. At the local lanes' ~2.8 tokens per second this is roughly 2600 tokens.
+LEASE = 930
 # Classes where the lane itself cannot work, so it reports offline for the whole window and
 # eligible work falls through the capability ladder to a local lane instead of waiting.
 HELD = ('quota_exhausted', 'auth_expired')
+# Classes that say nothing about the task, so their reason is never fed to the next prompt
+# as failed verification. A lease expiry is the lane running out of time rather than the
+# work being wrong, so it still consumes an attempt - three of them quarantine the task
+# with `lease_expired` on the row, which is a capacity problem for the owner to split -
+# but it must not teach the model to chase a defect that is not there.
+MUTED = HELD + ('lease_expired',)
 
 
 def lane_penalty(fleet, lane, kind, note, now=None):
@@ -330,7 +341,7 @@ def leased_generation(fleet, lane, cfg, provider, attempt):
     with subprocess.Popen([sys.executable, '-m', 'sloth.fleet_service', 'generate'],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           text=True, start_new_session=True) as child:
-        deadline = time.monotonic() + 930
+        deadline = time.monotonic() + LEASE
         try:
             while time.monotonic() < deadline:
                 with fleet.lock:
@@ -348,7 +359,10 @@ def leased_generation(fleet, lane, cfg, provider, attempt):
                     return json.loads(out)
                 except subprocess.TimeoutExpired:
                     job = None
-            raise ValueError('Generation lease timed out')
+            # The lane spent the whole lease without answering, which is a statement about
+            # its throughput and not about the task, so it is classified rather than
+            # reported as a verification failure.
+            raise ProviderError('lease_expired', f'Generation lease timed out after {LEASE}s')
         finally:
             if child.poll() is None:
                 os.killpg(child.pid, signal.SIGKILL)
@@ -391,7 +405,8 @@ def attempt_worker(fleet, lane, cfg, provider, attempt):
                     # back for another lane or for the next window.
                     fleet.release_attempt(repo, attempt['id'], note)
                 else:
-                    fleet.feedback[attempt['project'], attempt['id']] = note
+                    if kind not in MUTED:
+                        fleet.feedback[attempt['project'], attempt['id']] = note
                     fleet.fail_attempt(repo, attempt['id'], kind or 'failed', note)
     finally:
         with fleet.lock:
@@ -402,6 +417,13 @@ def attempt_worker(fleet, lane, cfg, provider, attempt):
 def quarantine_label(key, task, entry):
     return html.escape(f"{key} {task['title']} · quarantined · {entry.get('kind', 'failed')} · "
                        f"{entry.get('reason', '')} · attempt {entry.get('count', 0)}/{ATTEMPT_CAP}")
+
+
+def sweep_label(name, note):
+    # A project whose worktree metadata git cannot read is skipped rather than aborting
+    # the sweep, which is only safe while the owner can see that it stopped being swept:
+    # otherwise its .attempts worktrees accumulate forever on a host that never reboots.
+    return '<p>' + html.escape(f'attempt sweep failed · {name} · {note}') + '</p>'
 
 
 def monitor(fleet, cfg, lane):
@@ -496,6 +518,8 @@ def serve():
                     rows.append('<p><b>' + lane + '</b> ' + html.escape(' · '.join(status)) + form
                                 + '<input type="hidden" name="worker" value="' + lane + '"><select name="mode">'
                                 + options(['enabled', 'drain', 'offline']) + '</select> <button>Set mode</button></form>')
+                for name, note in sorted(fleet.gc_errors.items()):
+                    rows.append(sweep_label(name, note))
                 for repo in fleet.projects():
                     rows.append('<h3>' + repo.name + '</h3>')
                     question = repo / 'QUESTION.md'
