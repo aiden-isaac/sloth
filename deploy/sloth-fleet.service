@@ -7,6 +7,12 @@ WorkingDirectory=%h/.local/share/sloth-fleet/app
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 Environment=SLOTH_FLEET_HOME=%h/.local/share/sloth-fleet
 Environment=SLOTH_CHECK_IMAGE=mcr.microsoft.com/playwright:v1.64.1-noble
+# OpenSpec is a user-local standalone binary, so the PATH above is the only reason the
+# planning path can find it: a bare `systemd-run --user openspec --version` fails on
+# jarlaxle because the default user-manager PATH carries no %h/.local/bin. Naming the
+# binary absolutely means the planning path no longer depends on that PATH entry
+# surviving, and it pins the version on a host that keeps more than one.
+Environment=SLOTH_OPENSPEC=%h/.local/bin/openspec
 UMask=0077
 ExecStart=/usr/bin/python3 -m sloth.fleet_service
 Restart=on-failure

@@ -4,4 +4,8 @@ __pycache__/
 build/
 dist/
 .coverage
+# Written by deploy/sloth-deploy into the deployed checkout itself, so without this the
+# marker file makes a freshly deployed clean tree report its commit as "<sha>-dirty" and
+# the drift signal running_commit() exists to give stops meaning anything.
+.sloth-commit
 
