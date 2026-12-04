@@ -14,7 +14,17 @@
 # running attempt. Turning it ON sets the lane back to `enabled`. Both the flag and the
 # lane control move together.
 #
-# Usage: sloth-laptop-available [on|off|toggle]   (default: toggle)
+# Handing the GPU over also turns keep-awake ON (~/.config/hypr/keepawake.sh): if the
+# laptop falls asleep via hypridle while the fleet holds the lane, the model server dies
+# mid-generation and the attempt is lost. Withdrawing does NOT turn keep-awake back off --
+# you may want no-sleep for your own reasons. Set SLOTH_KEEPAWAKE=0 to skip the pairing.
+#
+# `status` prints waybar JSON for the ~/.config/waybar/config `custom/slothgpu` module. It
+# never touches SSH: the on/off paths record the resulting state under $XDG_RUNTIME_DIR and
+# `status` reads that file plus `systemctl --user is-active`, so it stays fast on every
+# waybar poll and still works with the coordinator unreachable.
+#
+# Usage: sloth-laptop-available [on|off|toggle|status]   (default: toggle)
 #
 # Config via environment (override in the Hyprland bind or a wrapper):
 #   SLOTH_HOST        SSH host of the coordinator            (default: jarlaxle)
@@ -25,6 +35,7 @@
 #   SLOTH_HOME        coordinator SLOTH_FLEET_HOME                  (default below)
 #   SLOTH_CONTROL     1 to move the laptop lane control, 0 to skip  (default: 1)
 #   SLOTH_CONTROL_WAIT seconds to wait for the coordinator to apply `offline` (default: 20)
+#   SLOTH_KEEPAWAKE   1 to turn keep-awake on with availability, 0 to skip  (default: 1)
 set -euo pipefail
 
 host="${SLOTH_HOST:-jarlaxle}"
@@ -35,6 +46,33 @@ app="${SLOTH_APP_DIR:-.local/share/sloth-fleet/app}"
 fleet_home="${SLOTH_HOME:-.local/share/sloth-fleet}"
 control="${SLOTH_CONTROL:-1}"
 control_wait="${SLOTH_CONTROL_WAIT:-20}"
+keepawake="${SLOTH_KEEPAWAKE:-1}"
+
+# Local state, so the waybar module never pays for an SSH round-trip.
+RUN="${XDG_RUNTIME_DIR:-/tmp}/sloth-laptop-available"
+STATE="$RUN/state"
+KEEPAWAKE_SH="$HOME/.config/hypr/keepawake.sh"
+mkdir -p "$RUN"
+
+waybar_refresh() { pkill -RTMIN+10 -x waybar 2>/dev/null || true; }
+
+print_status() {  # waybar custom module (JSON). Empty text = module hidden.
+  state=off
+  [ -f "$STATE" ] && read -r state <"$STATE" || true
+  if [ "$state" != on ]; then
+    printf '{"text":"","class":"off"}\n'
+    return
+  fi
+  unit_state=$(systemctl --user is-active "$unit" 2>/dev/null || true)
+  cls=available
+  [ "$unit_state" = active ] || cls=degraded
+  tip="GPU handed to the sloth fleet\nmodel unit ${unit}: ${unit_state:-unknown}"
+  [ "$cls" = available ] || tip="${tip} (not serving)"
+  tip="${tip}\nClick or SUPER + SHIFT + G to reclaim the GPU now: the lane goes"
+  tip="${tip}\noffline, any in-flight generation is cancelled within ~1 s before"
+  tip="${tip}\nit commits, and the model unit stops."
+  printf '{"text":"󰢮","class":"%s","tooltip":"%s"}\n' "$cls" "$tip"
+}
 
 remote() { ssh -o BatchMode=yes "$host" "$@"; }
 
@@ -50,15 +88,22 @@ lane_control() {
 
 action="${1:-toggle}"
 case "$action" in
+  status) print_status; exit 0 ;;
   toggle) [ "$(current)" = on ] && action=off || action=on ;;
   on|off) ;;
-  *) echo "usage: sloth-laptop-available [on|off|toggle]" >&2; exit 2 ;;
+  *) echo "usage: sloth-laptop-available [on|off|toggle|status]" >&2; exit 2 ;;
 esac
 
 if [ "$action" = on ]; then
   [ "$manage" = 1 ] && systemctl --user start "$unit"
   remote "mkdir -p \"\$(dirname ${flag})\" && touch ${flag}"
   lane_control enabled
+  # hypridle putting the laptop to sleep mid-generation would kill the model server and
+  # lose the attempt, so no-sleep comes with the handover.
+  if [ "$keepawake" = 1 ] && [ -x "$KEEPAWAKE_SH" ]; then
+    "$KEEPAWAKE_SH" on >/dev/null 2>&1 || true
+  fi
+  echo on >"$STATE"
   notify="laptop available to fleet"
 else
   # Request the lane offline and wait for the coordinator to confirm it, so the in-flight
@@ -74,8 +119,11 @@ else
   fi
   remote "rm -f ${flag}"
   [ "$manage" = 1 ] && systemctl --user stop "$unit"
+  # Keep-awake is deliberately left as it is: you may still want no-sleep for yourself.
+  echo off >"$STATE"
   notify="laptop withdrawn from fleet"
 fi
 
+waybar_refresh
 command -v notify-send >/dev/null 2>&1 && notify-send "Sloth" "$notify" || true
 echo "$notify"
